@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.1 - 2026-12-31
+
+### Fixed
+
+- 修正 README 中关于插件随 npm 包分发的过时说明。Helper 在安装或更新受管插件时从 ai-skills 的最新正式 Tag 快照读取源码。
+
 ## 3.0.0 - 2026-11-24
 
 ### Changed
