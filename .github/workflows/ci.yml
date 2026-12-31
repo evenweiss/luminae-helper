@@ -20,6 +20,8 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm install -g npm@11 --no-audit --no-fund
       - run: npm install --no-audit --no-fund
+      - run: npm --version
+      - run: npm ls --all
       # 多进程用例需等待 Git、原生句柄和子进程退出，保留明确的单例超时。
       - run: npm test -- --testTimeout=30000 --reporter=verbose
   pack:
