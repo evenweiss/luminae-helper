@@ -1,6 +1,5 @@
 import { discoverInstalledSkills, TOOLS } from "./constants.js";
 import { PLUGIN_HOSTS, listInstalledPlugins } from "./codex-plugin.js";
-import { readCachedSource } from "./public-source.js";
 
 function toolName(id) {
   return TOOLS.find(tool => tool.id === id)?.name ?? id;
@@ -27,5 +26,5 @@ export function collectInstalled() {
   const typeOrder = { "技能": 0, "插件": 1 };
   rows.sort((a, b) => typeOrder[a.type] - typeOrder[b.type]
     || a.tool.localeCompare(b.tool) || a.name.localeCompare(b.name));
-  return { rows, source: readCachedSource() };
+  return { rows };
 }

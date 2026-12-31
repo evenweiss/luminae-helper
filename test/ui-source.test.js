@@ -18,6 +18,7 @@ process.env.USERPROFILE = join(root, "home");
 mkdirSync(join(root, "skills", "runtime"), { recursive: true });
 writeFileSync(join(root, "skills/runtime/SKILL.md"), "---\nname: runtime\ndescription: test\n---\nbody");
 const { runInteractive } = await import("../src/lib/ui.js");
+const installer = await import("../src/lib/installer.js");
 const { SKILLS } = await import("../src/lib/constants.js");
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 beforeEach(() => {
@@ -25,8 +26,7 @@ beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "clear").mockImplementation(() => {});
   prompts.input.mockResolvedValue(""); prompts.checkbox.mockResolvedValue(["__back__"]);
-  inventory.collectInstalled.mockReturnValue({ rows: [], source: null });
-  source.remotePublicTag.mockResolvedValue("0.1.0");
+  inventory.collectInstalled.mockReturnValue({ rows: [] });
   SKILLS.splice(0);
 });
 it("loads runtime skills before offering the install list", async () => {
@@ -87,12 +87,22 @@ it("rescans installed content even when the install fails", async () => {
   expect(inventory.collectInstalled).toHaveBeenCalledTimes(2);
 });
 
-it("shows a startup check failure without blocking the menu", async () => {
-  source.remotePublicTag.mockRejectedValue(new Error("网络不可用"));
+it("keeps startup, installed content and backing out of install entirely local", async () => {
+  prompts.select.mockResolvedValueOnce("list").mockResolvedValueOnce("install")
+    .mockResolvedValueOnce("__back__").mockResolvedValueOnce("exit");
+  await runInteractive();
+  expect(source.remotePublicTag).not.toHaveBeenCalled();
+  expect(source.refreshPublicSource).not.toHaveBeenCalled();
+  expect(source.acquireCachedSource).not.toHaveBeenCalled();
+  expect(console.log.mock.calls.flat().join("\n")).not.toMatch(/正在检查技能与插件更新|已是最新|无法检查更新/);
+});
+
+it("keeps the menu available when the local inventory scan fails", async () => {
+  inventory.collectInstalled.mockImplementationOnce(() => { throw new Error("读取失败"); });
   prompts.select.mockResolvedValueOnce("exit");
   await runInteractive();
-  const output = console.log.mock.calls.map(([line]) => String(line)).join("\n");
-  expect(output).toContain("无法检查更新：网络不可用，安装时会重试");
+  expect(console.log.mock.calls.flat().join("\n")).toContain("已安装内容扫描失败：读取失败");
+  expect(prompts.select).toHaveBeenCalledOnce();
 });
 
 it("starts the uninstall skill list with nothing selected", async () => {
@@ -158,6 +168,21 @@ it.each([false, true])("only loads stale cache after explicit consent=%s", async
   await runInteractive();
   expect(SKILLS.map(s => s.id)).toEqual(consent ? ["runtime"] : []);
 });
+it("shares an explicitly accepted cache with the other panel and keeps the warning", async () => {
+  const release = vi.fn();
+  source.refreshPublicSource.mockRejectedValue(new Error("offline"));
+  source.acquireCachedSource.mockResolvedValue({ root, tag: "0.2.0", release });
+  plugins.listAllManagedPlugins.mockReturnValue([{ name: "workflow", hosts: ["codex"] }]);
+  prompts.select.mockResolvedValueOnce("install").mockResolvedValueOnce("skill").mockResolvedValueOnce("cache")
+    .mockResolvedValueOnce("install").mockResolvedValueOnce("plugin").mockResolvedValueOnce("exit");
+  await runInteractive();
+  expect(source.refreshPublicSource).toHaveBeenCalledOnce();
+  expect(source.acquireCachedSource).toHaveBeenCalledOnce();
+  expect(plugins.listAllManagedPlugins).toHaveBeenCalledExactlyOnceWith(root);
+  expect(console.log.mock.calls.flat().join("\n")).toContain("使用旧缓存 0.2.0（未确认最新）");
+  expect(release).toHaveBeenCalledOnce();
+});
+
 it("first download failure returns without an install list", async () => {
   source.refreshPublicSource.mockRejectedValue(new Error("offline")); source.acquireCachedSource.mockReturnValue(null);
   prompts.select.mockResolvedValueOnce("install").mockResolvedValueOnce("skill").mockResolvedValueOnce("exit");
@@ -167,6 +192,7 @@ it("uninstall needs neither remote source nor cache", async () => {
   source.refreshPublicSource.mockRejectedValue(new Error("must not fetch"));
   prompts.select.mockResolvedValueOnce("uninstall").mockResolvedValueOnce("skill").mockResolvedValueOnce("exit");
   await runInteractive();
+  expect(source.remotePublicTag).not.toHaveBeenCalled();
   expect(source.refreshPublicSource).not.toHaveBeenCalled(); expect(source.acquireCachedSource).not.toHaveBeenCalled();
 });
 
@@ -178,19 +204,22 @@ it.each(["back", "throw"])("releases the source when install selection ends via 
   await runInteractive();
   expect(release).toHaveBeenCalledExactlyOnceWith();
 });
-it("uses the validated local snapshot when startup tags match", async () => {
-  const cached = { root, tag: "0.1.0", commit: "abcdef1234", release: vi.fn() };
-  inventory.collectInstalled.mockReturnValue({ rows: [], source: { tag: "0.1.0", commit: "abcdef1234" } });
-  source.acquireCachedSource.mockResolvedValue(cached);
+it.each([["skill", "plugin"], ["plugin", "skill"]])("syncs on first %s selection and shares the snapshot with %s", async (first, second) => {
+  const snapshot = { root, tag: "0.3.0", commit: "abc", release: vi.fn() };
+  source.refreshPublicSource.mockResolvedValue(snapshot);
   plugins.listAllManagedPlugins.mockReturnValue([{ name: "workflow", hosts: ["codex"] }]);
-  plugins.installPlugin.mockResolvedValue({ pluginId: "workflow@luminae-helper", version: "1.2.3" });
-  prompts.checkbox.mockResolvedValueOnce(["workflow"]).mockResolvedValueOnce(["codex"]);
-  prompts.select.mockResolvedValueOnce("install").mockResolvedValueOnce("plugin").mockResolvedValueOnce("confirm").mockResolvedValueOnce("exit");
+  prompts.select.mockResolvedValueOnce("install").mockResolvedValueOnce(first)
+    .mockResolvedValueOnce("install").mockResolvedValueOnce(second).mockResolvedValueOnce("exit");
   await runInteractive();
-  expect(source.refreshPublicSource).not.toHaveBeenCalled();
-  expect(source.acquireCachedSource).toHaveBeenCalledTimes(1);
-  expect(plugins.installPlugin).toHaveBeenCalledExactlyOnceWith("workflow", undefined, "codex", root);
-  expect(cached.release).toHaveBeenCalled();
+  expect(source.remotePublicTag).not.toHaveBeenCalled();
+  expect(source.refreshPublicSource).toHaveBeenCalledOnce();
+  const [sync] = source.refreshPublicSource.mock.invocationCallOrder;
+  expect(sync).toBeGreaterThan(prompts.select.mock.invocationCallOrder[1]);
+  expect(sync).toBeLessThan(prompts.checkbox.mock.invocationCallOrder[0]);
+  expect(source.acquireCachedSource).not.toHaveBeenCalled();
+  expect(SKILLS.map(s => s.id)).toEqual(["runtime"]);
+  expect(plugins.listAllManagedPlugins).toHaveBeenCalledExactlyOnceWith(root);
+  expect(snapshot.release).toHaveBeenCalledOnce();
 });
 
 it("pulls at most once per session across install panels", async () => {
@@ -207,12 +236,28 @@ it("pulls at most once per session across install panels", async () => {
   expect(plugins.installPlugin).toHaveBeenCalledTimes(2);
 });
 
-it("releases a cache lease when the user declines it", async () => {
+it("releases a declined cache and retries on the next install attempt", async () => {
   const release = vi.fn().mockResolvedValue(undefined);
-  source.refreshPublicSource.mockRejectedValue(new Error("offline"));
+  source.refreshPublicSource.mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ root, tag: "0.3.0", release: vi.fn() });
   source.acquireCachedSource.mockResolvedValue({ root, tag: "0.2.0", commit: "old", release });
-  prompts.select.mockResolvedValueOnce("install").mockResolvedValueOnce("skill").mockResolvedValueOnce("back").mockResolvedValueOnce("exit");
-  await runInteractive(); expect(release).toHaveBeenCalledExactlyOnceWith();
+  prompts.select.mockResolvedValueOnce("install").mockResolvedValueOnce("skill").mockResolvedValueOnce("back")
+    .mockResolvedValueOnce("install").mockResolvedValueOnce("skill").mockResolvedValueOnce("exit");
+  await runInteractive();
+  expect(release).toHaveBeenCalledOnce();
+  expect(source.refreshPublicSource).toHaveBeenCalledTimes(2);
+  expect(SKILLS.map(s => s.id)).toEqual(["runtime"]);
+});
+
+it("releases the pending cache lease when the user interrupts the fallback prompt", async () => {
+  const release = vi.fn();
+  const interrupt = Object.assign(new Error("cancelled"), { name: "ExitPromptError" });
+  source.refreshPublicSource.mockRejectedValue(new Error("offline"));
+  source.acquireCachedSource.mockResolvedValue({ root, tag: "0.2.0", release });
+  prompts.select.mockResolvedValueOnce("install").mockResolvedValueOnce("skill").mockRejectedValueOnce(interrupt);
+  await expect(runInteractive()).rejects.toBe(interrupt);
+  expect(release).toHaveBeenCalledOnce();
+  expect(prompts.checkbox).not.toHaveBeenCalled();
 });
 
 it("steps back through plugin selection, tools and confirmation", async () => {
@@ -237,11 +282,58 @@ it("steps back through plugin selection, tools and confirmation", async () => {
   expect(plugins.installPlugin).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  ["install", "skill", "success", 1],
+  ["install", "skill", "retry", 2],
+  ["install", "skill", "failure", 3],
+  ["uninstall", "skill", "success", 1],
+  ["uninstall", "skill", "failure", 1],
+  ["install", "plugin", "success", 1],
+  ["install", "plugin", "failure", 1],
+  ["uninstall", "plugin", "success", 1],
+  ["uninstall", "plugin", "failure", 1],
+])("waits for Enter and returns to the main menu after %s %s (%s)", async (action, kind, outcome, attempts) => {
+  const uninstall = action === "uninstall";
+  const failed = outcome === "failure";
+  source.refreshPublicSource.mockResolvedValue({ root, tag: "0.3.0", release: vi.fn() });
+  let operation;
+  if (kind === "skill") {
+    if (uninstall) {
+      const dir = join(root, "home/.codex/skills/menu-case");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), "---\nname: menu-case\nmanaged-by: luminae-helper\n---\nbody");
+    }
+    operation = vi.spyOn(installer, uninstall ? "uninstallSkillFromTool" : "installSkillToTool");
+    operation.mockReturnValue({ success: !failed, message: "test error" });
+    if (outcome === "retry") operation.mockReturnValueOnce({ success: false, message: "retry" });
+    prompts.checkbox.mockResolvedValueOnce([uninstall ? "dir:menu-case" : "runtime"]).mockResolvedValueOnce(["codex"]);
+  } else {
+    plugins.listAllManagedPlugins.mockReturnValue([{ name: "workflow", hosts: ["codex"] }]);
+    plugins.listInstalledPlugins.mockImplementation(host => host === "codex" ? [{ name: "workflow" }] : []);
+    operation = uninstall ? plugins.uninstallPlugin : plugins.installPlugin;
+    if (failed) operation.mockRejectedValue(new Error("test error"));
+    else operation.mockResolvedValue({ version: "1.0.0" });
+    prompts.checkbox.mockResolvedValueOnce([uninstall ? "codex" : "workflow"])
+      .mockResolvedValueOnce([uninstall ? "workflow" : "codex"]);
+  }
+  prompts.select.mockResolvedValueOnce(action).mockResolvedValueOnce(kind)
+    .mockResolvedValueOnce("confirm").mockResolvedValueOnce("exit");
+  await runInteractive();
+  expect(operation).toHaveBeenCalledTimes(attempts);
+  const output = console.log.mock.calls.flat().join("\n");
+  expect(output).toContain(uninstall ? "卸载结果" : "安装结果");
+  if (failed) expect(output).toContain("test error");
+  expect(prompts.input).toHaveBeenCalledOnce();
+  expect(prompts.input.mock.calls[0][0].message).toBe("按回车返回主菜单…");
+  expect(prompts.select.mock.calls[3][0].message).toBe("选择操作:");
+  expect(prompts.input.mock.invocationCallOrder[0]).toBeLessThan(prompts.select.mock.invocationCallOrder[3]);
+});
+
 it("uninstalls a managed plugin after confirming the host", async () => {
   plugins.listInstalledPlugins.mockImplementation(host => host === "codex" ? [{ name: "workflow" }] : []);
   plugins.uninstallPlugin.mockResolvedValue({ pluginId: "workflow" });
   prompts.checkbox.mockResolvedValueOnce(["codex"]).mockResolvedValueOnce(["workflow"]);
-  prompts.select.mockResolvedValueOnce("uninstall").mockResolvedValueOnce("plugin").mockResolvedValueOnce("confirm");
+  prompts.select.mockResolvedValueOnce("uninstall").mockResolvedValueOnce("plugin").mockResolvedValueOnce("confirm").mockResolvedValueOnce("exit");
   await runInteractive();
   expect(plugins.uninstallPlugin).toHaveBeenCalledExactlyOnceWith("workflow", "codex");
 });
@@ -253,7 +345,7 @@ it("uninstalls several plugins across hosts in one pass", async () => {
   plugins.uninstallPlugin.mockImplementation(name => name === "b" ? Promise.reject(new Error("boom")) : Promise.resolve({ pluginId: name }));
   prompts.checkbox.mockResolvedValueOnce(["codex", "claude-code"])
     .mockResolvedValueOnce(["a", "b"]).mockResolvedValueOnce(["c"]);
-  prompts.select.mockResolvedValueOnce("uninstall").mockResolvedValueOnce("plugin").mockResolvedValueOnce("confirm");
+  prompts.select.mockResolvedValueOnce("uninstall").mockResolvedValueOnce("plugin").mockResolvedValueOnce("confirm").mockResolvedValueOnce("exit");
   await runInteractive();
   expect(plugins.uninstallPlugin.mock.calls).toEqual([["a", "codex"], ["b", "codex"], ["c", "claude-code"]]);
   const output = console.log.mock.calls.flat().join("\n");
@@ -274,7 +366,7 @@ it("steps back through plugin uninstall hosts, plugins and confirmation", async 
     .mockResolvedValueOnce(["codex", "claude-code"]).mockResolvedValueOnce(["a"]).mockResolvedValueOnce(["c"])
     .mockResolvedValueOnce(["a"]).mockResolvedValueOnce(["c"]);
   prompts.select.mockResolvedValueOnce("uninstall").mockResolvedValueOnce("plugin")
-    .mockResolvedValueOnce("back").mockResolvedValueOnce("confirm");
+    .mockResolvedValueOnce("back").mockResolvedValueOnce("confirm").mockResolvedValueOnce("exit");
   await runInteractive();
   expect(plugins.uninstallPlugin.mock.calls).toEqual([["a", "codex"], ["c", "claude-code"]]);
   const pluginStep = prompts.checkbox.mock.calls[2][0];

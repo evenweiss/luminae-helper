@@ -4,7 +4,7 @@ import { select as Select, input, Separator } from "@inquirer/prompts";
 import wcswidth from "wcwidth";
 import checkboxWithActionRows from "./checkbox-with-action-rows.js";
 import { SKILLS, TOOLS, detectInstalledTools, setSkillsSource, useInstalledSkills } from "./constants.js";
-import { refreshPublicSource, acquireCachedSource, remotePublicTag } from "./public-source.js";
+import { refreshPublicSource, acquireCachedSource } from "./public-source.js";
 import { installSkillToTool, uninstallSkillFromTool } from "./installer.js";
 import { collectInstalled } from "./inventory.js";
 import { PLUGIN_HOSTS, listAllManagedPlugins, listInstalledPlugins, installPlugin, uninstallPlugin, pluginHostNote } from "./codex-plugin.js";
@@ -565,14 +565,7 @@ async function runFlow(isUninstall, session) {
       const { allSuccess, failedKeys, permanentFailedKeys, resultRows } = await stepExecute(selectedSkillIds, selectedToolIds, isUninstall);
       if (allSuccess) {
         printResultTable(isUninstall ? "卸载结果" : "安装结果", resultRows);
-        await input(
-          {
-            message: "按任意键退出...",
-            theme: { prefix: PROMPT_PREFIX, style: { highlight: (t) => chalk.cyan(t) } },
-          },
-          inquirerContext
-        ).catch(() => {});
-        return "exit";
+        return "done";
       } else {
         // 卸载操作失败是"未安装"，重试无意义；安装操作失败可重试
         if (!isUninstall && failedKeys.size > 0) {
@@ -593,50 +586,22 @@ async function runFlow(isUninstall, session) {
           }
           if (retrySuccess && accumulatedPermanent.size === 0) {
             printResultTable("安装结果", accumulatedResultRows);
-            await input(
-              {
-                message: "按任意键退出...",
-                theme: { prefix: PROMPT_PREFIX, style: { highlight: (t) => chalk.cyan(t) } },
-              },
-              inquirerContext
-            ).catch(() => {});
-            return "exit";
+            return "done";
           } else if (retrySuccess && accumulatedPermanent.size > 0) {
             // 重试成功但仍有不可重试的失败项（如"不支持"）
             printResultTable("安装结果", accumulatedResultRows);
             console.log(chalk.yellow(TERM_GUTTER + `⚠ ${accumulatedPermanent.size} 项不可重试，已跳过，请检查说明\n`));
-            await input(
-              {
-                message: "按任意键返回主菜单...",
-                theme: { prefix: PROMPT_PREFIX, style: { highlight: (t) => chalk.cyan(t) } },
-              },
-              inquirerContext
-            ).catch(() => {});
-            return "back";
+            return "done";
           }
         } else if (permanentFailedKeys.size > 0 && failedKeys.size === 0) {
           // 全部是 permanent 失败，无重试价值
           printResultTable(isUninstall ? "卸载结果" : "安装结果", resultRows);
           console.log(chalk.yellow(TERM_GUTTER + `⚠ ${permanentFailedKeys.size} 项操作未完成，已跳过，请检查说明\n`));
-          await input(
-            {
-              message: "按任意键返回主菜单...",
-              theme: { prefix: PROMPT_PREFIX, style: { highlight: (t) => chalk.cyan(t) } },
-            },
-            inquirerContext
-          ).catch(() => {});
-          return "back";
+          return "done";
         }
         printResultTable(isUninstall ? "卸载结果" : "安装结果", resultRows);
         console.log(chalk.red(TERM_GUTTER + "❌ 操作未能全部成功，请手动检查。\n"));
-        await input(
-          {
-            message: "按任意键返回主菜单...",
-            theme: { prefix: PROMPT_PREFIX, style: { highlight: (t) => chalk.cyan(t) } },
-          },
-          inquirerContext
-        ).catch(() => {});
-        return "back";
+        return "done";
       }
     }
   }
@@ -812,8 +777,7 @@ async function runInteractivePluginInstall(session) {
     if (error?.name === "ExitPromptError") return "exit";
     console.log(chalk.red(TERM_GUTTER + error.message));
   }
-  await input({ message: "按回车返回主菜单…" }, inquirerContext).catch(() => {});
-  return "back";
+  return "done";
 }
 
 async function runInteractivePluginUninstall() {
@@ -945,58 +909,10 @@ async function runInteractivePluginUninstall() {
   printResultTable("卸载结果", rows);
   if (failed) console.log(chalk.red(TERM_GUTTER + `❌ ${failed} 项卸载失败，请手动检查。\n`));
   else console.log(chalk.green(TERM_GUTTER + `✅ 已卸载 ${ok} 项\n`));
-  await input({ message: "按任意键退出..." }, inquirerContext).catch(() => {});
-  return "exit";
+  return "done";
 }
 
 // ── Main ──
-function printStartupStatus({ inventory, inventoryError, remoteTag, remoteError }) {
-  const { source } = inventory;
-  let line;
-  let color = chalk.gray;
-  if (remoteError) {
-    const reason = remoteError.replace(/^无法获取技能与插件源：/, "").replace(/。$/, "");
-    line = `⚠ 无法检查更新：${reason}，安装时会重试`;
-    color = chalk.yellow;
-  } else if (!source) {
-    line = `可安装版本 ${remoteTag}（本地无快照）`;
-  } else if (remoteTag !== source.tag) {
-    line = `技能与插件 ${remoteTag}（本地 ${source.tag}，安装时更新）`;
-    color = chalk.yellow;
-  } else {
-    line = `技能与插件 ${source.tag}（已是最新）`;
-    color = chalk.green;
-  }
-  if (inventoryError) {
-    console.log(chalk.yellow(TERM_GUTTER + `⚠ 已安装内容扫描失败：${inventoryError}`));
-    console.log(color(TERM_GUTTER + line) + "\n");
-    return;
-  }
-  console.log(color(TERM_GUTTER + line) + "\n");
-}
-
-async function loadStartupStatus() {
-  console.log(chalk.gray(TERM_GUTTER + "正在读取已安装内容…"));
-  let inventory;
-  let inventoryError = null;
-  try {
-    inventory = collectInstalled();
-  } catch (error) {
-    inventoryError = error.message;
-    inventory = { rows: [], source: null };
-  }
-  console.log(chalk.gray(TERM_GUTTER + "正在检查技能与插件更新…"));
-  try {
-    return { inventory, inventoryError, remoteTag: await remotePublicTag() };
-  } catch (error) {
-    return { inventory, inventoryError, remoteError: error.message };
-  }
-}
-
-function needsPull({ inventory, remoteTag }) {
-  return !inventory.source || !remoteTag || remoteTag !== inventory.source.tag;
-}
-
 async function useCachedSource(session, failure) {
   console.log(chalk.yellow(TERM_GUTTER + `拉取失败：${failure}`));
   const cached = await acquireCachedSource();
@@ -1004,72 +920,59 @@ async function useCachedSource(session, failure) {
     console.log(chalk.red(TERM_GUTTER + "本地没有可用缓存，无法继续安装。"));
     return null;
   }
-  const choice = await pick({
-    message: `是否使用本地缓存 ${cached.tag} 继续安装？`,
-    choices: [
-      { name: "返回，不安装", value: "back" },
-      { name: "使用此缓存（未确认是最新版本）", value: "cache" },
-    ],
-  });
-  if (choice !== "cache") {
-    try { await cached.release?.(); } catch { /* ignore release failures */ }
-    return null;
+  try {
+    const choice = await pick({
+      message: `是否使用本地缓存 ${cached.tag} 继续安装？`,
+      choices: [
+        { name: "返回，不安装", value: "back" },
+        { name: "使用此缓存（未确认是最新版本）", value: "cache" },
+      ],
+    });
+    if (choice !== "cache") return null;
+    session.source = cached;
+    session.usedFallback = true;
+    return cached;
+  } finally {
+    // 只有明确接受后，缓存占用才交由本次交互在退出时释放。
+    if (session.source !== cached) {
+      try { await cached.release?.(); } catch { /* ignore release failures */ }
+    }
   }
-  session.source = cached;
-  session.pullRequired = false;
-  session.usedFallback = true;
-  return cached;
 }
 
 async function ensureSource(session) {
+  // 技能和插件共用本轮选定的快照。未取得快照时下次进入可重试。
   if (session.source) return session.source;
-  if (!session.pullRequired) {
-    const cached = await acquireCachedSource();
-    if (cached) {
-      session.source = cached;
-      return cached;
-    }
-    session.pullRequired = true;
-  }
-  // Git 缺失时启动检查已经失败，这里不再重复一次注定失败的拉取。
-  if (session.remoteError?.startsWith("找不到 Git")) {
-    return useCachedSource(session, session.remoteError);
-  }
-  // 进度只占一行，拉取结束立即擦掉；获取结果由下一屏的「技能 x.y.z」标题表达。
   showProgress("正在获取技能与插件…");
+  let failure;
   try {
-    const source = await refreshPublicSource();
-    clearProgress();
-    session.source = source;
-    session.pullRequired = false;
-    return source;
+    session.source = await refreshPublicSource();
+    return session.source;
   } catch (error) {
+    failure = error.message;
+  } finally {
     clearProgress();
-    return useCachedSource(session, error.message);
   }
+  return useCachedSource(session, failure);
 }
 
 export async function runInteractive() {
-  const startup = await loadStartupStatus();
-  printBanner();
-  printStartupStatus(startup);
-  const session = {
-    pullRequired: needsPull(startup),
-    source: null,
-    remoteError: startup.remoteError,
-    usedFallback: false,
-  };
-  let inventoryCache = startup.inventory;
-  let firstMenu = true;
+  const session = { source: null, usedFallback: false };
+  let inventoryCache;
   let exit = false;
 
   try {
     while (!exit) {
-      if (!firstMenu) {
-        publicSourceLabel = "";
-        printBanner();
+      publicSourceLabel = "";
+      printBanner();
+      if (!inventoryCache) {
+        try {
+          inventoryCache = collectInstalled();
+        } catch (error) {
+          inventoryCache = { rows: [] };
+          console.log(chalk.yellow(TERM_GUTTER + `⚠ 已安装内容扫描失败：${error.message}`));
+        }
       }
-      firstMenu = false;
 
       const action = await pick(
         {
@@ -1077,7 +980,7 @@ export async function runInteractive() {
           choices: [
             { name: padChoice("安装 / 更新", 20), value: "install" },
             { name: padChoice("卸载", 20), value: "uninstall" },
-            { name: padChoice("已安装", 20), value: "list" },
+            { name: padChoice("查看已安装", 20), value: "list" },
             { name: padChoice("退出", 20), value: "exit" },
           ],
         }
@@ -1113,11 +1016,12 @@ export async function runInteractive() {
       } catch (error) {
         console.log(chalk.yellow(TERM_GUTTER + `重新扫描已安装内容失败：${error.message}`));
       }
-      if (result === "exit" || result === "abort") {
+      if (result === "done") {
+        await input({ message: "按回车返回主菜单…" }, inquirerContext);
+      } else if (result === "exit" || result === "abort") {
         exit = true;
       }
       await afterPromptFlush();
-      // "back" or "done" → loop continues, show main menu again
     }
   } finally {
     try { await session.source?.release?.(); } catch { /* ignore release failures */ }

@@ -96,7 +96,7 @@ export async function acquireCachedSource(options = {}) {
 }
 
 /**
- * 只读远端引用，不 clone/fetch，也不写缓存；用于启动时检查最新正式 Tag。
+ * outdated 只读远端引用来检查最新正式 Tag，不下载源码或写入缓存。
  */
 export async function remotePublicTag(options = {}) {
   const { repo } = optionsWithDefaults(options);

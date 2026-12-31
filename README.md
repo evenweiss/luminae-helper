@@ -2,7 +2,11 @@
 
 AI 编程工具的技能和插件安装 CLI。一键将 AI agent 技能安装到 Claude Code、Cursor、Codex、Hermes Agent、OpenCode 和 Pi。
 
-技能和插件的源码都从正式 Tag 获取。启动时只做轻量检查：读取本地技能快照、扫描已安装内容，并用 `git ls-remote` 查远端最新正式 Tag（只查不拉、不写缓存）。初始化完成后清屏，显示 banner 和一行状态摘要（版本与更新状态），过程提示不再残留。启动判断需要更新（或无法确认）时，进入安装面板才拉取；拉取成功一次后本进程不再拉。拉取失败时会询问是否用本地缓存继续，没有可用缓存则停止。安装或卸载结束后（无论成功与否）会重新扫描已安装内容；进入「已安装」页只展示最近一次扫描结果，不再现场检索。版本号统一不带 `v`。技能复制到目标工具，插件按工具复制或登记。首次安装需要网络与 Git；卸载和 `--version` 不需要拉取源码。
+启动时只扫描本机已安装的技能和插件。选择「查看已安装」或「卸载」也不会访问远端源仓库。要单独检查更新，可运行 `luminae-helper outdated`。
+
+首次进入「安装 / 更新」下的技能或插件安装页时，Helper 会同步源仓库，选取最新正式 Tag 的快照。本次运行中，两个安装页共用这份快照，返回主菜单再进入也不会重复同步。同步失败时，可选择使用已验证的本地缓存。若没有可用缓存或选择返回，下次进入安装页会重试。
+
+在交互模式下，技能和插件安装或卸载结束后，无论成功或失败，Helper 都会显示结果并重新扫描已安装内容。按回车返回主菜单，可继续操作或选择「退出」。「查看已安装」展示最近一次扫描结果。版本号统一不带 `v`。技能复制到目标工具，插件按工具复制或登记。首次安装需要网络与 Git。
 
 ## 前置条件
 
@@ -76,7 +80,7 @@ luminae-helper plugin uninstall ai-development-workflow --tool cursor
 
 ### 卸载
 
-再次运行 `luminae-helper`，在第一步主菜单中选择「卸载」，再选「技能」或「插件」。
+在主菜单选择「卸载」，再选「技能」或「插件」。
 
 技能：只删除带有 `managed-by: luminae-helper` 标识的文件，不会误删用户手动创建或 AI 工具自带的同名文件。
 
@@ -86,7 +90,7 @@ luminae-helper plugin uninstall ai-development-workflow --tool cursor
 
 ### 查看已安装
 
-主菜单选「已安装」，或直接运行 `luminae-helper list`。按工具列出 Helper 管理的技能与插件，插件带版本；技能源码没有版本字段，版本列显示 `—`。
+主菜单选「查看已安装」，或直接运行 `luminae-helper list`。按工具列出 Helper 管理的技能与插件，插件带版本；技能源码没有版本字段，版本列显示 `—`。
 
 ### 其他命令
 
@@ -176,6 +180,6 @@ npm pack
 
 技能测试使用临时源码、Git 仓库和目标目录；插件测试使用内置 fixture 快照目录。受管插件源码位于 ai-skills 仓库的 `plugins/` 目录（[ai-skills 仓库](https://github.com/evenweiss/ai-skills)），安装时从最新正式 Tag 的快照读取，不再随包分发，也不需要预生成。
 
-生成的插件包随 npm 包分发，继续使用 `ai-development-workflow@luminae-helper`，安装时无需访问 `ai-skills`。测试、打包和 npm 安装过程均无需下载技能。`commands/` 和 `skills/` 的旧生成目录不进入 npm 包。
+在 Codex 和 Claude Code 中，`ai-development-workflow` 的受管插件标识仍为 `ai-development-workflow@luminae-helper`。测试、打包和通过 npm 安装 Helper 时均无需下载技能。`commands/` 和 `skills/` 的旧生成目录不进入 npm 包。
 
 需要正式发布 CLI 时再执行 `npm publish`，技能的新 Tag 不要求 CLI 同步发版。

@@ -5,6 +5,8 @@ import { join } from "node:path";
 
 const fixture = vi.hoisted(() => ({ home: "" }));
 vi.mock("os", async original => ({ ...await original(), homedir: () => fixture.home }));
+vi.mock("../src/lib/public-source.js", () => ({ readCachedSource: vi.fn() }));
+const { readCachedSource } = await import("../src/lib/public-source.js");
 const { collectInstalled } = await import("../src/lib/inventory.js");
 
 let root;
@@ -23,10 +25,10 @@ it("lists managed skills and plugins without calling host CLIs", () => {
   writeFileSync(join(plugin, ".luminae-helper-plugin"), "luminae-helper\n");
   writeFileSync(join(plugin, ".cursor-plugin", "plugin.json"), JSON.stringify({ name: "ai-development-workflow", version: "0.10.2" }));
 
-  const { rows, source } = collectInstalled();
+  const { rows } = collectInstalled();
   expect(rows).toEqual([
     { type: "技能", tool: "Codex", name: "git-push", version: "—" },
     { type: "插件", tool: "Cursor", name: "ai-development-workflow", version: "0.10.2" },
   ]);
-  expect(source).toBeNull();
+  expect(readCachedSource).not.toHaveBeenCalled();
 });
