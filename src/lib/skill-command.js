@@ -1,89 +1,98 @@
-import { discoverInstalledSkills, discoverSkills, TOOLS } from "./constants.js";
-import { installSkillToTool, uninstallSkillFromTool } from "./installer.js";
+import { snapshotSkills, scanInstalledSkills, TOOLS } from "./constants.js";
+import { skillJob } from "./operation-plan.js";
+import { runCommandJobs } from "./command-result.js";
+import { isDigest } from "./installation-record.js";
+import { matchUninstall } from "./recovery.js";
 import { refreshPublicSource } from "./public-source.js";
 import { commandExists } from "../utils/platform.js";
 
-const usage = `用法：luminae-helper skill install <技能ID...|--all> --tool <工具ID>
-      luminae-helper skill uninstall <技能ID...|--all> --tool <工具ID>`;
+const usage = `用法：luminae-helper skill install <技能ID...|--all> --tool <工具ID> [--confirm-change <摘要>]
+      luminae-helper skill uninstall <技能ID...|--all> --tool <工具ID> [--confirm-change <摘要>]`;
 const toolIds = TOOLS.map(tool => tool.id).join("、");
 
 function parse(args) {
   const [action, ...rest] = args;
   const toolIndex = rest.indexOf("--tool");
-  if (!["install", "uninstall"].includes(action) || toolIndex < 1 || toolIndex !== rest.length - 2) throw new Error(usage);
-  const names = rest.slice(0, toolIndex);
-  const toolId = rest[toolIndex + 1];
-  if (!toolId || names.some(name => name.startsWith("-") && name !== "--all")) throw new Error(usage);
-  const all = names[0] === "--all";
-  if (all ? names.length !== 1 : names.length === 0) throw new Error(usage);
-  return { action, names, all, toolId };
+  if (!["install", "uninstall"].includes(action) || toolIndex < 1) throw new Error(usage);
+  const ids = rest.slice(0, toolIndex);
+  const [toolId, option, confirm] = rest.slice(toolIndex + 1);
+  const all = ids.includes("--all");
+  if (!toolId || toolId.startsWith("-") || (all && ids.length !== 1) || (!all &&
+    ids.some(id => !id || id.startsWith("-") || id === "." || id === ".." || /[\\/\0]/.test(id)))) {
+    throw new Error(usage);
+  }
+  if (option !== undefined && (option !== "--confirm-change" || all || ids.length !== 1 ||
+    !isDigest(confirm) || rest.length !== toolIndex + 4)) throw new Error(usage);
+  const tool = TOOLS.find(t => t.id === toolId);
+  if (!tool) throw new Error(`不支持工具 ${toolId}。可用工具：${toolIds}`);
+  return { action, tool, all, confirm, names: all ? [] : [...new Set(ids)] };
 }
 
-async function install(names, all, tool) {
-  const source = await refreshPublicSource();
+async function install(tool, request) {
+  const available = () => commandExists(tool.command);
+  if (!available()) throw new Error(`未检测到 ${tool.name}。请先安装：${tool.installHint}`);
+  const snapshot = await refreshPublicSource();
   try {
-    const catalog = discoverSkills(source.root);
-    const missing = all ? [] : names.filter(id => !catalog.some(skill => skill.id === id));
+    const skills = snapshotSkills(snapshot);
+    const catalog = new Map(skills.map(skill => [skill.id, skill]));
+    const ids = request.all ? [...catalog.keys()] : request.names;
+    const missing = ids.filter(id => !catalog.has(id));
     if (missing.length) {
-      throw new Error(`技能 ${source.tag} 中没有 ${missing.join("、")}。可安装：${catalog.map(skill => skill.id).sort().join("、")}`);
+      throw new Error(`技能 ${snapshot.tag} 中没有 ${missing.join("、")}。可安装：${[...catalog.keys()].sort().join("、")}`);
     }
-    const selected = all ? catalog : names.map(id => catalog.find(skill => skill.id === id));
-    const failed = [];
-    for (const skill of selected) {
-      const result = installSkillToTool(skill, tool);
-      if (!result.success) {
-        failed.push(skill.id);
-        console.log(`  ❌ ${skill.id}: ${result.message}`);
-        continue;
-      }
-      console.log(`  已安装 ${skill.id} 到 ${tool.name}（技能 ${source.tag}）`);
-      console.log(`  ${result.message}`);
-    }
-    if (failed.length) throw new Error(`${failed.length} 项安装失败：${failed.join("、")}`);
+    const jobs = ids.map(id => skillJob({ tool, action: "install", id, skill: catalog.get(id), snapshot, available }));
+    await runCommandJobs(jobs, request);
   } finally {
-    await source.release?.();
+    await snapshot.release?.();
   }
 }
 
-function uninstall(names, all, tool) {
-  const installed = discoverInstalledSkills([tool]);
-  const idOf = entry => entry.id.replace(/^(dir|file):/, "");
-  const missing = all ? [] : names.filter(id => !installed.some(entry => idOf(entry) === id));
+async function uninstall(tool, request) {
+  const { names, all } = request;
+  const { pending } = matchUninstall({ kind: "skill", toolId: tool.id, ...request });
+  const { items, issues } = scanInstalledSkills([tool]);
+  const current = items.map(skill => ({
+    id: skill.id.replace(/^(dir|file):/, ""),
+    mode: skill.legacyCommand ? "file" : "dir",
+  })).filter(target => all || names.includes(target.id));
+
+  // 先收尾原请求，防止全量重发将后来新增的同名文件或其他技能一并卸载。
+  if (pending.length) {
+    const jobs = pending.map(record => skillJob({
+      tool, action: "uninstall", id: record.target.id, mode: record.target.mode, pending: record,
+    }));
+    const extras = current.filter(({ id, mode }) => !pending.some(r => r.target.id === id &&
+      (r.target.mode === mode || r.request?.modes && !r.request.modes.includes(mode))));
+    if (extras.length) issues.push(`仍有目标未处理，请另行核验：${extras.map(t => t.mode + ":" + t.id).join("、")}`);
+    try {
+      await runCommandJobs(jobs, request);
+    } catch (error) {
+      if (!issues.length) throw error;
+      issues.push(error.message);
+    }
+    if (issues.length) throw new Error(issues.join("\n"));
+    return;
+  }
+
+  if (issues.length) throw new Error(issues.join("\n"));
+  const missing = names.filter(id => !current.some(entry => entry.id === id));
   if (missing.length) throw new Error(`${tool.name} 没有 Helper 安装的技能 ${missing.join("、")}。`);
-  const entries = all ? installed : installed.filter(entry => names.includes(idOf(entry)));
-  if (!entries.length) {
+  if (!current.length) {
     console.log(`  ${tool.name} 没有 Helper 管理的技能。`);
     return;
   }
-  const failed = [];
-  for (const entry of entries) {
-    const name = idOf(entry);
-    const result = uninstallSkillFromTool(entry, tool);
-    if (!result.success) {
-      failed.push(name);
-      console.log(`  ❌ ${name}: ${result.message}`);
-      continue;
-    }
-    console.log(`  已从 ${tool.name} 卸载 ${name}`);
-  }
-  if (failed.length) throw new Error(`${failed.length} 项卸载失败：${failed.join("、")}`);
+  const jobs = current.map(target => skillJob({ tool, action: "uninstall", ...target }));
+  await runCommandJobs(jobs, request);
 }
 
 export async function runSkillCommand(args) {
   const help = ["--help", "-h"];
-  if (help.includes(args[0]) || (["install", "uninstall"].includes(args[0]) && help.includes(args[1]))) {
-    console.log(`${usage}\n可用工具：${toolIds}\n--all：安装全部技能，或卸载该工具全部受管技能`);
+  if ((args.length === 1 && help.includes(args[0])) ||
+    (args.length === 2 && ["install", "uninstall"].includes(args[0]) && help.includes(args[1]))) {
+    console.log(`${usage}\n可用工具：${toolIds}\n--all：安装全部技能，或卸载该工具全部受管技能
+--confirm-change：仅用于明确指定一个技能 ID，按上次提示的范围执行。卸载及其确认无需联网。`);
     return;
   }
-
-  const { action, names, all, toolId } = parse(args);
-  const tool = TOOLS.find(tool => tool.id === toolId);
-  if (!tool) throw new Error(`不支持工具 ${toolId}。可用工具：${toolIds}`);
-
-  if (action === "install") {
-    if (!commandExists(tool.command)) throw new Error(`未检测到 ${tool.name}。请先安装：${tool.installHint}`);
-    await install(names, all, tool);
-  } else {
-    uninstall(names, all, tool);
-  }
+  const { action, tool, ...request } = parse(args);
+  return action === "install" ? install(tool, request) : uninstall(tool, request);
 }

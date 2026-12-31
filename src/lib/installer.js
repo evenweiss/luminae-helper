@@ -1,150 +1,123 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, copyFileSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
-import { isManagedSkill, withManagedBy } from "./managed-by.js";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { inspectLocal, inspectTree } from "./content.js";
+import { assertParents, digest, ownedWork, stat } from "./installation-record.js";
 
-function ensureDir(filePath) {
-  const dir = dirname(filePath);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
+const changed = path => new Error("目标在操作期间发生变化，已保留：" + path);
+const same = (a, b) => a?.fingerprint === b?.fingerprint && digest(a?.stamp ?? null) === digest(b?.stamp ?? null);
+const fileSteps = new Set(["files", "remove", "legacy"]);
+
+function read(target) {
+  assertParents(target.path);
+  return inspectLocal(target);
+}
+
+// 文件移出原位置后，其他进程持有的句柄仍可能修改它。此时不能清理。
+function verifyOriginals(record) {
+  const work = ownedWork(record.operation);
+  if (!work) return;
+  for (const [name, plan] of [["backup", record], ["removed", record], ["legacy", record.legacy]]) {
+    const path = join(work, name);
+    if (!stat(path)) continue;
+    try {
+      if (!plan?.local || !same(read({ ...plan.target, path }), plan.local)) throw changed(path);
+    } catch (error) {
+      throw Object.assign(error, { unknown: true });
+    }
   }
 }
 
-function copyFile(src, dest) {
-  ensureDir(dest);
-  copyFileSync(src, dest);
+function checkFile(step, record) {
+  verifyOriginals(record);
+  const { target, local } = step === "legacy" ? record.legacy : record;
+  const found = read(target);
+  if (step === "files") {
+    if (found?.fingerprint === record.candidate.fingerprint) return true;
+    if (!found && local) {
+      const root = ownedWork(record.operation);
+      if (root && same(read({ ...target, path: join(root, "backup") }), local)) return false;
+      throw changed(target.path);
+    }
+  } else if (!found) return true;
+  if (!same(found, local)) throw changed(target.path);
+  return false;
 }
 
-/** 目录名黑名单：复制 skill 目录时跳过这些条目，避免污染用户 home */
-const COPY_SKIP_ENTRIES = new Set(["node_modules", ".git", ".DS_Store", "Thumbs.db", "README.md"]);
+function stage(job, record, root) {
+  const next = join(root, "next");
+  if (stat(next)) rmSync(next, { recursive: true });
+  mkdirSync(next);
+  const output = inspectTree(job.sourceDir, { kind: record.target.kind, candidate: true,
+    emit(relative, bytes, mode) {
+      const dest = join(next, relative);
+      if (!bytes) mkdirSync(dest);
+      else {
+        writeFileSync(dest, bytes, { mode, flag: "wx" });
+        if (process.platform !== "win32" && mode & 0o111) chmodSync(dest, mode);
+      }
+    } });
+  if (output.fingerprint !== record.candidate.fingerprint ||
+    read({ ...record.target, path: next }).fingerprint !== output.fingerprint) {
+    throw new Error("候选内容发生变化，请重新预览");
+  }
+  return next;
+}
 
-function copyDir(src, dest, managedContent) {
-  ensureDir(dest);
-  const tmpDest = mkdtempSync(dest + ".__tmp__");
-  const backupDest = tmpDest + ".__bak__";
-  let hasBackup = false;
-  let committed = false;
-  try {
-    for (const entry of readdirSync(src, { withFileTypes: true })) {
-      if (COPY_SKIP_ENTRIES.has(entry.name) || entry.isSymbolicLink()) continue;
-      const srcPath = join(src, entry.name);
-      const destPath = join(tmpDest, entry.name);
-      if (entry.isDirectory()) copyDir(srcPath, destPath);
-      else copyFile(srcPath, destPath);
+function moveOriginal(target, original, backup) {
+  if (!same(read(target), original) || stat(backup)) throw changed(target.path);
+  renameSync(target.path, backup);
+  if (!same(read({ ...target, path: backup }), original)) throw changed(backup);
+}
+
+function runFile(job, step, record) {
+  const root = ownedWork(record.operation);
+  if (!root) throw new Error("缺失原操作的工作目录");
+  const { target, local } = step === "legacy" ? record.legacy : record;
+  if (step !== "files") {
+    if (step === "legacy" && read(record.target)?.fingerprint !== record.candidate.fingerprint) {
+      throw changed(record.target.path);
     }
-    if (managedContent !== undefined) writeFileSync(join(tmpDest, "SKILL.md"), managedContent, "utf8");
-    if (lstatSync(dest, { throwIfNoEntry: false })) {
-      renameSync(dest, backupDest);
-      hasBackup = true;
-    }
-    renameSync(tmpDest, dest);
-    committed = true;
-  } catch (error) {
-    if (hasBackup && !lstatSync(dest, { throwIfNoEntry: false })) {
-      try { renameSync(backupDest, dest); }
-      catch { throw new Error(`安装失败，旧内容保留于 ${backupDest}`); }
+    moveOriginal(target, local, join(root, step === "legacy" ? "legacy" : "removed"));
+    return;
+  }
+  const next = stage(job, record, root);
+  const backup = join(root, "backup");
+  assertParents(target.path);
+  mkdirSync(dirname(target.path), { recursive: true });
+  if (local && !stat(backup)) moveOriginal(target, local, backup);
+  if (stat(target.path)) throw changed(target.path);
+  try { renameSync(next, target.path); }
+  catch (error) {
+    // 只撤回本次独占、尚未被其他人改写的替换。
+    if (local && !stat(target.path) && same(read({ ...target, path: backup }), local)) {
+      renameSync(backup, target.path);
     }
     throw error;
-  } finally {
-    if (existsSync(tmpDest)) rmSync(tmpDest, { recursive: true, force: true });
-    if (committed && hasBackup) rmSync(backupDest, { recursive: true, force: true });
   }
 }
 
-/** Only regular managed copies belong to the public installer; links have separate owners. */
-function isInstalledByUs(destPath, isDirBased) {
-  try {
-    const stat = lstatSync(destPath);
-    if (isDirBased ? !stat.isDirectory() : !stat.isFile()) return false;
-    const file = isDirBased ? join(destPath, "SKILL.md") : destPath;
-    return lstatSync(file).isFile() && isManagedSkill(readFileSync(file, "utf8"));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Install a skill to a specific tool destination.
- * @param {object} skill - skill object from constants.js
- * @param {object} tool - tool object from constants.js
- * @returns {{ success: boolean, message: string }}
- */
-export function installSkillToTool(skill, tool) {
-  const target = skill.installTargets?.find(tgt => tgt.toolId === tool.id && tgt.installMode === "dir");
-  if (!target) return { success: false, message: `该工具不支持此技能：${tool.name}` };
-  if (!skill.sourceDir) return { success: false, message: `找不到 ${skill.id} 的技能源。` };
-
-  const destPath = target.destPath();
-  const legacyPath = tool.commandDir && join(tool.commandDir(), `${skill.id}.md`);
-  let installed = false;
-  try {
-    if (lstatSync(destPath, { throwIfNoEntry: false }) && !isInstalledByUs(destPath, true)) {
-      return { success: false, skipped: true, message: `目标已存在且非本工具安装，已跳过：${destPath}` };
-    }
-    const legacy = legacyPath && lstatSync(legacyPath, { throwIfNoEntry: false });
-    if (legacy && !isInstalledByUs(legacyPath, false)) {
-      return { success: false, skipped: true, message: `存在非本工具安装的同名旧命令，已跳过：${legacyPath}` };
-    }
-    const srcSkillFile = join(skill.sourceDir, "SKILL.md");
-    if (!lstatSync(srcSkillFile).isFile()) throw new Error("SKILL.md 不是普通文件");
-    const managedContent = withManagedBy(readFileSync(srcSkillFile, "utf8"));
-    copyDir(skill.sourceDir, destPath, managedContent);
-    installed = true;
-
-    if (legacy) {
-      const current = lstatSync(legacyPath, { throwIfNoEntry: false });
-      if (current) {
-        if (current.ino !== legacy.ino || current.dev !== legacy.dev || current.mtimeMs !== legacy.mtimeMs
-          || !isInstalledByUs(legacyPath, false)) {
-          return { success: false, skipped: true, message: `技能已安装，旧命令在安装期间发生变化，已保留：${legacyPath}` };
+export function withFileSteps(job) {
+  return {
+    ...job,
+    check(step, record) {
+      return fileSteps.has(step) ? checkFile(step, record) : job.check(step, record);
+    },
+    run(step, record) {
+      return fileSteps.has(step) ? runFile(job, step, record) : job.run(step, record);
+    },
+    verifyWork(record) {
+      verifyOriginals(record);
+      job.verifyWork?.(record);
+    },
+    async verify(record) {
+      if (record.target.mode !== "market") {
+        const local = read(record.target);
+        if (record.action === "install" ? local?.fingerprint !== record.candidate.fingerprint : local !== null) {
+          throw changed(record.target.path);
         }
-        try { unlinkSync(legacyPath); }
-        catch (error) { if (error.code !== "ENOENT") throw error; }
+        if (record.legacy && read(record.legacy.target)) throw changed(record.legacy.target.path);
       }
-    }
-    return { success: true, message: `已安装到 ${destPath}` };
-  } catch (error) {
-    const message = installed ? `技能已安装到 ${destPath}，未完成旧命令清理` : "安装失败";
-    return { success: false, message: `${message}：${error.message}` };
-  }
-}
-
-/**
- * Uninstall a skill from a specific tool.
- */
-export function uninstallSkillFromTool(skill, tool) {
-  const target = skill.installTargets?.find(tgt => tgt.toolId === tool.id);
-  if (!target) {
-    return { success: false, message: `该工具不支持此技能：${tool.name}` };
-  }
-
-  let destPath;
-  try {
-    destPath = target.destPath();
-  } catch (e) {
-    return { success: false, message: e.message };
-  }
-  const isDirBased = target.installMode === "dir";
-
-  if (!isInstalledByUs(destPath, isDirBased)) {
-    if (existsSync(destPath)) {
-      return { success: false, message: `目标路径 ${destPath} 存在但非本工具安装，已跳过删除` };
-    }
-    return { success: false, message: "未安装" };
-  }
-
-  if (isDirBased) {
-    try {
-      rmSync(destPath, { recursive: true, force: true });
-    } catch (e) {
-      return { success: false, message: `卸载失败：${e.message}` };
-    }
-    return { success: true, message: `已从 ${destPath} 卸载` };
-  } else {
-    try {
-      unlinkSync(destPath);
-    } catch (e) {
-      return { success: false, message: `卸载失败：${e.message}` };
-    }
-    return { success: true, message: `已从 ${destPath} 卸载` };
-  }
+      await job.verify?.(record);
+    },
+  };
 }

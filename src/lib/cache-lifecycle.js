@@ -40,7 +40,10 @@ export async function withCacheLock(cacheDir, action) {
     while (true) {
       try { renameSync(waiting, lock); break; }
       catch (error) {
-        if (!["EEXIST", "ENOTEMPTY"].includes(error.code)) throw error;
+        // Windows 重命名到已存在的锁目录时可能返回访问错误。没有该目录时保留原权限错误。
+        const contended = process.platform === "win32" && ["EPERM", "EACCES"].includes(error.code)
+          && lstatSync(lock, { throwIfNoEntry: false })?.isDirectory();
+        if (!contended && !["EEXIST", "ENOTEMPTY"].includes(error.code)) throw error;
         reapDeadLock(lock);
         if (Date.now() >= deadline) throw new Error("技能缓存正在更新，请稍后重试");
         await delay(50);

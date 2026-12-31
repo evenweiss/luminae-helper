@@ -1,33 +1,23 @@
-import "./fixture.js";
-import { describe, it, expect } from "vitest";
+import { fixtureSkills } from "./fixture.js";
+import { afterEach, describe, it, expect } from "vitest";
 import { join } from "path";
 import { tmpdir } from "os";
-import { existsSync, readFileSync, rmSync } from "fs";
-import { TOOLS, SKILLS, detectInstalledTools } from "../src/lib/constants.js";
-import { installSkillToTool, uninstallSkillFromTool } from "../src/lib/installer.js";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { TOOLS, detectInstalledTools } from "../src/lib/constants.js";
+import { executeSkill, isolateHome } from "./skill-fixture.js";
 import { commandExists } from "../src/utils/platform.js";
 
+let home;
 function withTempTarget(skill) {
-  const tmpDir = join(tmpdir(), "luminae-helper-test-" + Date.now() + "-" + Math.random().toString(16).slice(2));
-  return {
-    skill: {
-      ...skill,
-      installTargets: [
-        {
-          toolId: "test-tool",
-          installMode: "dir",
-          destPath: () => join(tmpDir, skill.id),
-        },
-      ],
-    },
-    tool: {
-      id: "test-tool",
-      name: "Test Tool",
-    },
-    destPath: join(tmpDir, skill.id),
-    tmpDir,
-  };
+  home = mkdtempSync(join(tmpdir(), "luminae-helper-test-"));
+  isolateHome(home);
+  const tool = TOOLS.find(t => t.id === "codex");
+  return { skill, tool, destPath: join(tool.skillDir(), skill.id) };
 }
+afterEach(() => {
+  if (home) rmSync(home, { recursive: true, force: true });
+  home = undefined;
+});
 
 describe("constants.js", () => {
   describe("TOOLS", () => {
@@ -50,12 +40,12 @@ describe("constants.js", () => {
 
   describe("discoverSkills", () => {
     it("should find entries from bundled commands/ or skills/ directories", () => {
-      expect(SKILLS.length).toBeGreaterThan(0);
-      expect(SKILLS.map(s => s.id)).toEqual(expect.arrayContaining(["git-push", "identity"]));
+      expect(fixtureSkills.length).toBeGreaterThan(0);
+      expect(fixtureSkills.map(s => s.id)).toEqual(expect.arrayContaining(["git-push", "identity"]));
     });
 
     it("each skill has id, name, description, installTargets", () => {
-      for (const skill of SKILLS) {
+      for (const skill of fixtureSkills) {
         expect(skill).toHaveProperty("id");
         expect(skill).toHaveProperty("name");
         expect(skill).toHaveProperty("description");
@@ -65,14 +55,14 @@ describe("constants.js", () => {
     });
 
     it("skill with YAML frontmatter should parse name and description", () => {
-      const identity = SKILLS.find(s => s.id === "identity");
+      const identity = fixtureSkills.find(s => s.id === "identity");
       expect(identity).toBeDefined();
       // frontmatter 中的 name 优先于 skillId 推导
       expect(identity.name).toBe("identity");
     });
 
     it("installTargets destPath should be a function returning a string", () => {
-      for (const skill of SKILLS) {
+      for (const skill of fixtureSkills) {
         for (const target of skill.installTargets) {
           expect(typeof target.destPath).toBe("function");
           expect(typeof target.destPath()).toBe("string");
@@ -81,7 +71,7 @@ describe("constants.js", () => {
     });
 
     it("routes every source entry to Skill directories for all supported tools", () => {
-      for (const skill of SKILLS) {
+      for (const skill of fixtureSkills) {
         for (const target of skill.installTargets) {
           const tool = TOOLS.find(t => t.id === target.toolId);
           expect(target.installMode).toBe("dir");
@@ -105,60 +95,47 @@ describe("constants.js", () => {
 
 // ── installer.js ──
 describe("installer.js", () => {
-  describe("installSkillToTool", () => {
-    it("should install a skill in dir mode", () => {
-      const { skill, tool, destPath, tmpDir } = withTempTarget(SKILLS.find(s => s.id === "identity"));
-      const result = installSkillToTool(skill, tool);
+  describe("skill install", () => {
+    it("should install a skill in dir mode", async () => {
+      const { skill, tool, destPath } = withTempTarget(fixtureSkills.find(s => s.id === "identity"));
+      const result = await executeSkill(skill, tool);
       expect(result.success).toBe(true);
-      if (existsSync(destPath)) rmSync(destPath, { recursive: true, force: true });
-      if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+      expect(existsSync(destPath)).toBe(true);
     });
 
-    it("should fail if skill source not found", () => {
-      const tmpDir = join(tmpdir(), "luminae-helper-test-" + Date.now());
-      const fakeSkill = {
-        id: "nonexistent",
-        name: "Fake",
-        description: "Nope",
-        installTargets: TOOLS.map(t => ({
-          toolId: t.id,
-          installMode: "dir",
-          destPath: () => join(tmpDir, "fake"),
-        })),
-      };
-      const result = installSkillToTool(fakeSkill, { id: TOOLS[0].id, name: TOOLS[0].name });
+    it("should fail if skill source not found", async () => {
+      const { skill, tool } = withTempTarget({ id: "nonexistent" });
+      const result = await executeSkill(skill, tool);
       expect(result.success).toBe(false);
       expect(result.message).toContain("找不到 nonexistent 的技能源");
     });
   });
 
-  describe("uninstallSkillFromTool", () => {
-    it("should uninstall a dir-mode skill after installing", () => {
-      const { skill, tool, tmpDir } = withTempTarget(SKILLS.find(s => s.id === "identity"));
+  describe("skill uninstall", () => {
+    it("should uninstall a dir-mode skill after installing", async () => {
+      const { skill, tool } = withTempTarget(fixtureSkills.find(s => s.id === "identity"));
 
-      const installResult = installSkillToTool(skill, tool);
+      const installResult = await executeSkill(skill, tool);
       expect(installResult.success).toBe(true);
 
-      const result = uninstallSkillFromTool(skill, tool);
+      const result = await executeSkill(skill, tool, "uninstall");
       expect(result.success).toBe(true);
-      if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
     });
 
-    it("should return failure if not installed", () => {
-      const { skill, tool, tmpDir } = withTempTarget(SKILLS.find(s => s.id === "git-push"));
+    it("should return failure if not installed", async () => {
+      const { skill, tool } = withTempTarget(fixtureSkills.find(s => s.id === "git-push"));
 
-      const result = uninstallSkillFromTool(skill, tool);
+      const result = await executeSkill(skill, tool, "uninstall");
       expect(result.success).toBe(false);
       expect(result.message).toContain("未安装");
-      if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
     });
   });
 
   describe("install then verify content", () => {
-    it("installed SKILL.md content includes source plus managed-by marker", () => {
-      const { skill, tool, destPath, tmpDir } = withTempTarget(SKILLS.find(s => s.id === "git-push"));
+    it("installed SKILL.md content includes source plus managed-by marker", async () => {
+      const { skill, tool, destPath } = withTempTarget(fixtureSkills.find(s => s.id === "git-push"));
 
-      installSkillToTool(skill, tool);
+      await executeSkill(skill, tool);
       const srcPath = join(skill.sourceDir, "SKILL.md");
 
       const destContent = readFileSync(join(destPath, "SKILL.md"), "utf-8");
@@ -167,17 +144,13 @@ describe("installer.js", () => {
       expect(destContent).toContain("managed-by: luminae-helper");
       // 移除新增 metadata 后与源一致
       expect(destContent.replace("metadata:\n  managed-by: luminae-helper\n", "")).toBe(srcContent);
-
-      rmSync(tmpDir, { recursive: true, force: true });
     });
 
-    it("dir mode should copy all files from skill directory", () => {
-      const { skill, tool, destPath, tmpDir } = withTempTarget(SKILLS.find(s => s.id === "identity"));
+    it("dir mode should copy all files from skill directory", async () => {
+      const { skill, tool, destPath } = withTempTarget(fixtureSkills.find(s => s.id === "identity"));
 
-      installSkillToTool(skill, tool);
+      await executeSkill(skill, tool);
       expect(existsSync(join(destPath, "SKILL.md"))).toBe(true);
-
-      rmSync(tmpDir, { recursive: true, force: true });
     });
   });
 });
