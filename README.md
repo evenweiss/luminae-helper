@@ -176,6 +176,6 @@ npm pack
 
 技能测试使用临时源码、Git 仓库和目标目录；插件测试使用内置 fixture 快照目录。受管插件源码位于 ai-skills 仓库的 `plugins/` 目录（[ai-skills 仓库](https://github.com/evenweiss/ai-skills)），安装时从最新正式 Tag 的快照读取，不再随包分发，也不需要预生成。
 
-生成的插件包随 npm 包分发，继续使用 `ai-development-workflow@luminae-helper`，安装时无需访问 `ai-skills`。测试、打包和 npm 安装过程均无需下载技能。`commands/` 和 `skills/` 的旧生成目录不进入 npm 包。
+在 Codex 和 Claude Code 中，`ai-development-workflow` 的受管插件标识仍为 `ai-development-workflow@luminae-helper`。测试、打包和通过 npm 安装 Helper 时均无需下载技能。`commands/` 和 `skills/` 的旧生成目录不进入 npm 包。
 
 需要正式发布 CLI 时再执行 `npm publish`，技能的新 Tag 不要求 CLI 同步发版。
