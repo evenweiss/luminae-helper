@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -48,7 +48,9 @@ function shim(command) {
   const file = join(bin, command + ".cmd");
   writeFileSync(file, "@echo unexpected > shim-ran\r\n@exit /b 77\r\n");
   const found = spawnSync("where.exe", [command], { cwd: root, env, encoding: "utf8" });
-  expect(found.stdout.trim().toLowerCase()).toBe(file.toLowerCase());
+  // Windows 临时目录可能使用 8.3 短名，where.exe 会返回同一文件的长路径。
+  expect(found.status, found.stderr).toBe(0);
+  expect(realpathSync.native(found.stdout.trim())).toBe(realpathSync.native(file));
 }
 
 if (windows) {

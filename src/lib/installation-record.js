@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, statSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -10,6 +10,9 @@ export const stat = path => lstatSync(path, { throwIfNoEntry: false });
 export function assertParents(path, root = homedir()) {
   const parts = relative(root, path).split(sep);
   if (isAbsolute(relative(root, path)) || parts[0] === ".." || resolve(root, ...parts) !== resolve(path)) throw new Error("目标超出用户目录");
+  // Windows 上从普通文件继续查找子路径也可能得到 ENOENT。用户目录本身允许指向有效目录的链接。
+  const home = statSync(root, { throwIfNoEntry: false });
+  if (home && !home.isDirectory()) throw new Error("用户目录不是目录：" + root);
   let dir = root;
   for (const part of parts.slice(0, -1)) {
     dir = join(dir, part);

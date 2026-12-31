@@ -98,3 +98,14 @@ it("reports total failure rather than an empty installation if all host paths ar
   expect(stdout).not.toHaveBeenCalled();
   expect(stderr.mock.calls.flat().join("\n")).toContain("无法读取已安装内容");
 });
+
+it("reports an invalid host parent before treating its missing skill directory as empty", async () => {
+  put(join(fixture.home, ".codex"), "not a directory");
+  put(join(fixture.home, ".cursor/skills/demo/SKILL.md"), managed);
+  const inventory = collectInstalled();
+  expect(inventory.status).toBe("partial");
+  expect(inventory.rows).toMatchObject([{ toolId: "cursor", id: "demo" }]);
+  expect(inventory.scans.find(scan => scan.kind === "skill" && scan.toolId === "codex").status).toBe("failed");
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  expect(await runCli(["skill", "uninstall", "--all", "--tool", "codex"])).toBe(1);
+});

@@ -1,5 +1,6 @@
 import { join } from "path";
 import { lstatSync, readdirSync, readFileSync } from "fs";
+import { assertParents } from "./installation-record.js";
 import { isManagedSkill } from "./managed-by.js";
 
 function parseSkillMeta(skillId, content) {
@@ -94,6 +95,7 @@ function readInstalledRoot(tool, mode, parent) {
   const issues = [];
   let entries;
   try {
+    assertParents(parent);
     const stat = lstatSync(parent, { throwIfNoEntry: false });
     if (!stat) return { items, issues, status: "empty" };
     if (!stat.isDirectory()) throw new Error("需要普通目录");

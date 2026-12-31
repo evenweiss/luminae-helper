@@ -1,3 +1,4 @@
+import { isolateHome } from "./skill-fixture.js";
 import { fixtureSkills } from "./fixture.js";
 import { describe, it, expect } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "fs";
@@ -13,6 +14,7 @@ describe("parseSkillMeta (via discoverSkills)", () => {
 
   it("preserves metadata in the catalog and installed list after a Windows checkout", () => {
     const root = mkdtempSync(join(tmpdir(), "luminae-test-skills-"));
+    isolateHome(root);
     const skillDir = () => join(root, "skills");
     const dir = join(skillDir(), "demo");
     try {
