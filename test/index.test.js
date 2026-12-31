@@ -28,6 +28,7 @@ it("prints help and rejects unknown commands without opening the menu", async ()
 });
 
 it("lists installed content without launching the interactive menu", async () => {
+  ui.printInstalledContent.mockReturnValue({ rows: [], status: "empty" });
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   try { expect(await api.runCli(["list"])).toBe(0); }
   finally { log.mockRestore(); }

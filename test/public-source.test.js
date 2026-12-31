@@ -9,21 +9,27 @@ import * as source from "../src/lib/public-source.js";
 
 const children = [];
 const roots = [];
-const itPosix = process.platform === "win32" ? it.skip : it; // Windows locks cache files during rename.
 async function startChild(code, env = process.env) {
   const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["pipe", "pipe", "pipe"], env });
   children.push(child);
   let errors = ""; child.stderr.on("data", chunk => { errors += chunk; });
   const ready = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("child timeout: " + errors)), 7000);
+    const timer = setTimeout(() => reject(new Error("child timeout: " + errors)), 20000);
     let output = "";
     child.stdout.on("data", chunk => { output += chunk; if (output.includes("\n")) { clearTimeout(timer); resolve(JSON.parse(output.split("\n")[0])); } });
     child.on("exit", code => { clearTimeout(timer); if (!output.includes("\n")) reject(new Error(`child exit ${code}: ${errors}`)); });
   });
   return { child, ready };
 }
-afterEach(() => { for (const child of children.splice(0)) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  for (const child of children.splice(0)) {
+    if (child.exitCode !== null || child.signalCode !== null) continue;
+    const exited = once(child, "exit");
+    child.kill("SIGKILL");
+    await exited;
+  }
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+});
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "public-source-test-"));
   roots.push(root);
@@ -61,6 +67,14 @@ describe("public skill source", () => {
     expect(second.tag).toBe("0.2.0"); expect(second.root).not.toBe(first.root);
     expect(readFileSync(join(first.root, "skills/demo/SKILL.md"), "utf8")).toContain("first");
     expect(source.readCachedSource(f.options).commit).toBe(second.commit);
+    expect(first.skills[0].sourceDir).toBe(join(first.root, "skills", "demo"));
+    const cached = await source.acquireCachedSource(f.options);
+    expect(cached.skills[0].sourceDir).toBe(join(second.root, "skills", "demo"));
+    await cached.release();
+    expect(() => first.verify()).not.toThrow();
+    writeFileSync(join(first.root, "skills/demo/SKILL.md"), "outside edit");
+    expect(() => first.verify()).toThrow(/快照/);
+    expect(() => second.verify()).not.toThrow();
   });
   it("checks the remote latest tag without creating any cache and strips a v prefix", async () => {
     const f = fixture(); f.commit("first"); f.git("tag", "0.1.0"); f.git("tag", "v0.2.0");
@@ -88,14 +102,18 @@ describe("public skill source", () => {
     await expect(source.refreshPublicSource(f.options)).rejects.toThrow("快照已被修改");
     expect(readFileSync(join(first.root, "skills/demo/SKILL.md"), "utf8")).toBe("keep local edit");
   });
-  itPosix("allows concurrent first installs and concurrent release refreshes to share the cache", async () => {
+  it("allows concurrent first installs and concurrent release refreshes to share the cache", async () => {
     const f = fixture(); f.commit("first"); f.git("tag", "0.1.0");
     const first = await Promise.allSettled([source.refreshPublicSource(f.options), source.refreshPublicSource(f.options)]);
-    expect(first.map(r => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    for (const item of first) if (item.status === "rejected") throw item.reason;
+    expect(first.map(r => r.value.tag)).toEqual(["0.1.0", "0.1.0"]);
     f.commit("second"); f.git("tag", "0.2.0");
     const second = await Promise.allSettled([source.refreshPublicSource(f.options), source.refreshPublicSource(f.options)]);
-    expect(second.map(r => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    for (const item of second) if (item.status === "rejected") throw item.reason;
     expect(second.map(r => r.value.tag)).toEqual(["0.2.0", "0.2.0"]);
+    for (const item of [...first, ...second]) await item.value.release();
+    expect(readdirSync(join(f.options.cacheDir, "leases"))).toEqual([]);
+    expect(readdirSync(join(f.options.cacheDir, "snapshots"))).toEqual([second[0].value.commit]);
   });
   it("keeps only current and leased snapshots, pruning history after the last release", async () => {
     const f = fixture(); f.commit("first"); f.git("tag", "0.1.0");
@@ -152,7 +170,7 @@ describe("public skill source", () => {
     expect(existsSync(ready.root)).toBe(false);
     expect(readdirSync(join(f.options.cacheDir, "snapshots"))).toEqual([second.commit]);
   });
-  itPosix("reclaims a crashed reader's lease and an abandoned operation lock", async () => {
+  it("reclaims a crashed reader's lease and an abandoned operation lock", async () => {
     const f = fixture(); f.commit("first"); f.git("tag", "0.1.0");
     const module = pathToFileURL(join(import.meta.dirname, "../src/lib/public-source.js")).href;
     const lifecycle = pathToFileURL(join(import.meta.dirname, "../src/lib/cache-lifecycle.js")).href;

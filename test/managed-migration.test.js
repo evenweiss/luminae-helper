@@ -3,8 +3,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parse } from "yaml";
-import { SKILLS, discoverInstalledSkills, setSkillsSource } from "../src/lib/constants.js";
-import { installSkillToTool, uninstallSkillFromTool } from "../src/lib/installer.js";
+import { discoverSkills, discoverInstalledSkills } from "../src/lib/constants.js";
+import { executeSkill, isolateHome } from "./skill-fixture.js";
 
 const fm = header => `---\nname: demo\n${header}\n---\nbody\n`;
 const unmanaged = [
@@ -38,13 +38,13 @@ describe("managed Skill migration", () => {
   let root, dest, source, skill, tool;
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "managed-migration-"));
+    isolateHome(root);
     source = join(root, "source/skills/demo/SKILL.md");
     mkdirSync(dirname(source), { recursive: true });
     writeFileSync(source, fm("description: source\nmetadata:\n  note: keep"));
-    setSkillsSource(join(root, "source"));
+    [skill] = discoverSkills(join(root, "source"));
     tool = { id: "fixture", skillDir: () => join(root, "skills"), commandDir: () => join(root, "commands") };
     dest = join(tool.skillDir(), "demo");
-    skill = { ...SKILLS[0], installTargets: [{ toolId: tool.id, installMode: "dir", destPath: () => dest }] };
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
   const contentFile = dest => join(dest, "SKILL.md");
@@ -55,38 +55,41 @@ describe("managed Skill migration", () => {
     writeFileSync(join(dest, "user.txt"), "user sentinel");
   }
 
-  it.each(unmanaged)("preserves %s during discovery/install/uninstall", (_, text) => {
+  it.each(unmanaged)("preserves %s during discovery/install/uninstall", async (_, text) => {
     put(text);
     expect(discoverInstalledSkills([tool])).toEqual([]);
     expect(readFileSync(contentFile(dest), "utf8")).toBe(text);
-    expect(installSkillToTool(skill, tool).success).toBe(false);
-    expect(uninstallSkillFromTool(skill, tool).success).toBe(false);
+    expect((await executeSkill(skill, tool)).success).toBe(false);
+    expect((await executeSkill(skill, tool, "uninstall")).success).toBe(false);
     expect(readFileSync(contentFile(dest), "utf8")).toBe(text);
     expect(readFileSync(join(dest, "user.txt"), "utf8")).toBe("user sentinel");
   });
 
-  it.each(managed)("updates and removes %s without changing source", (_, text) => {
+  it.each(managed)("updates and removes %s without changing source", async (_, text) => {
     put(text);
     expect(discoverInstalledSkills([tool])).toHaveLength(1);
     expect(readFileSync(contentFile(dest), "utf8")).toBe(text);
     const sourceText = readFileSync(source, "utf8");
-    expect(installSkillToTool(skill, tool).success).toBe(true);
+    expect((await executeSkill(skill, tool)).success).toBe(false);
+    expect(readFileSync(contentFile(dest), "utf8")).toBe(text);
+    expect(readFileSync(join(dest, "user.txt"), "utf8")).toBe("user sentinel");
+    expect((await executeSkill(skill, tool, "install", true)).success).toBe(true);
     const updated = readFileSync(contentFile(dest), "utf8");
     const header = parse(updated.split("---\n")[1]);
     expect(header["managed-by"]).toBeUndefined();
     expect(header.metadata).toEqual({ note: "keep", "managed-by": "luminae-helper" });
     expect(updated.slice(updated.indexOf("\n---\n") + 5)).toBe("body\n");
     expect(readFileSync(source, "utf8")).toBe(sourceText);
-    expect(installSkillToTool(skill, tool).success).toBe(true);
+    expect((await executeSkill(skill, tool)).success).toBe(true);
     expect(readFileSync(contentFile(dest), "utf8")).toBe(updated);
-    expect(uninstallSkillFromTool(discoverInstalledSkills([tool])[0], tool).success).toBe(true);
+    expect((await executeSkill(discoverInstalledSkills([tool])[0], tool, "uninstall")).success).toBe(true);
     expect(existsSync(dest)).toBe(false);
   });
 
-  it("normalizes legacy source on new install, preserving metadata/comments/body", () => {
+  it("normalizes legacy source on new install, preserving metadata/comments/body", async () => {
     const text = fm("# retained comment\nmanaged-by: luminae-helper\nmetadata: { note: keep }");
     writeFileSync(source, text);
-    expect(installSkillToTool(skill, tool).success).toBe(true);
+    expect((await executeSkill(skill, tool)).success).toBe(true);
     const installed = readFileSync(contentFile(dest), "utf8");
     const header = parse(installed.split("---\n")[1]);
     expect(header["managed-by"]).toBeUndefined();
@@ -96,11 +99,11 @@ describe("managed Skill migration", () => {
     expect(readFileSync(source, "utf8")).toBe(text);
   });
 
-  it.each([false, true])("migrates anchored legacy source without breaking aliases (update=%s)", update => {
+  it.each([false, true])("migrates anchored legacy source without breaking aliases (update=%s)", async update => {
     const text = fm("managed-by: &owner luminae-helper\nother: *owner\nmetadata: { note: keep }");
     writeFileSync(source, text);
     if (update) put(fm("managed-by: luminae-helper"));
-    expect(installSkillToTool(skill, tool).success).toBe(true);
+    expect((await executeSkill(skill, tool, "install", update)).success).toBe(true);
     const installed = readFileSync(contentFile(dest), "utf8");
     const header = parse(installed.split("---\n")[1]);
     expect(header.other).toBe("luminae-helper");
@@ -109,24 +112,24 @@ describe("managed Skill migration", () => {
     expect(readFileSync(source, "utf8")).toBe(text);
   });
 
-  it("preserves references to an anchored legacy key during migration", () => {
+  it("preserves references to an anchored legacy key during migration", async () => {
     writeFileSync(source, fm("&owner managed-by: luminae-helper\nother: *owner"));
-    expect(installSkillToTool(skill, tool).success).toBe(true);
+    expect((await executeSkill(skill, tool)).success).toBe(true);
     const header = parse(readFileSync(contentFile(dest), "utf8").split("---\n")[1]);
     expect(header.other).toBe("managed-by");
     expect(header.metadata["managed-by"]).toBe("luminae-helper");
   });
 
-  it.each([fm("metadata: ["), fm("managed-by: other-tool"), fm("managed-by: luminae-helper\nmetadata: { managed-by: other-tool }")])("invalid/conflicting source preserves existing managed target", text => {
+  it.each([fm("metadata: ["), fm("managed-by: other-tool"), fm("managed-by: luminae-helper\nmetadata: { managed-by: other-tool }")])("invalid/conflicting source preserves existing managed target", async text => {
     const original = fm("managed-by: luminae-helper");
     put(original);
     writeFileSync(source, text);
-    expect(installSkillToTool(skill, tool).success).toBe(false);
+    expect((await executeSkill(skill, tool)).success).toBe(false);
     expect(readFileSync(contentFile(dest), "utf8")).toBe(original);
     expect(readFileSync(join(dest, "user.txt"), "utf8")).toBe("user sentinel");
   });
 
-  it.each([false, true])("preserves foreign symbolic links (dangling=%s)", dangling => {
+  it.each([false, true])("preserves foreign symbolic links (dangling=%s)", async dangling => {
     const outside = join(root, "outside");
     const outsideFile = join(outside, "SKILL.md");
     if (!dangling) {
@@ -136,30 +139,30 @@ describe("managed Skill migration", () => {
     mkdirSync(dirname(dest), { recursive: true });
     symlinkSync(outside, dest);
     expect(discoverInstalledSkills([tool])).toEqual([]);
-    expect(installSkillToTool(skill, tool).success).toBe(false);
-    expect(uninstallSkillFromTool(skill, tool).success).toBe(false);
+    expect((await executeSkill(skill, tool)).success).toBe(false);
+    expect((await executeSkill(skill, tool, "uninstall")).success).toBe(false);
     expect(lstatSync(dest).isSymbolicLink()).toBe(true);
     if (!dangling) expect(readFileSync(outsideFile, "utf8")).toBe(fm("managed-by: luminae-helper"));
   });
 
-  it("preserves directory with a linked SKILL.md", () => {
+  it("preserves directory with a linked SKILL.md", async () => {
     const outside = join(root, "outside.md");
     writeFileSync(outside, fm("managed-by: luminae-helper"));
     mkdirSync(dest, { recursive: true });
     symlinkSync(outside, join(dest, "SKILL.md"));
     expect(discoverInstalledSkills([tool])).toEqual([]);
-    expect(installSkillToTool(skill, tool).success).toBe(false);
-    expect(uninstallSkillFromTool(skill, tool).success).toBe(false);
+    expect((await executeSkill(skill, tool)).success).toBe(false);
+    expect((await executeSkill(skill, tool, "uninstall")).success).toBe(false);
     expect(lstatSync(join(dest, "SKILL.md")).isSymbolicLink()).toBe(true);
   });
 
-  it("does not delete pre-existing adjacent staging or backup content", () => {
+  it("does not delete pre-existing adjacent staging or backup content", async () => {
     for (const suffix of [".__tmp__", ".__bak__"]) {
       mkdirSync(dest + suffix, { recursive: true });
       writeFileSync(join(dest + suffix, "mine.txt"), "keep adjacent");
     }
-    expect(installSkillToTool(skill, tool).success).toBe(true);
-    expect(installSkillToTool(skill, tool).success).toBe(true);
+    expect((await executeSkill(skill, tool)).success).toBe(true);
+    expect((await executeSkill(skill, tool)).success).toBe(true);
     for (const suffix of [".__tmp__", ".__bak__"]) expect(readFileSync(join(dest + suffix, "mine.txt"), "utf8")).toBe("keep adjacent");
   });
 });
@@ -169,16 +172,19 @@ describe("legacy command discovery and uninstall", () => {
   let root, tool, command;
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "legacy-uninstall-"));
+    isolateHome(root);
     tool = { id: "fixture", commandDir: () => root };
     command = join(root, "demo.md");
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  it.each(managed)("removes %s from the old layout", (_, text) => {
+  it.each(managed)("removes %s from the old layout", async (_, text) => {
     writeFileSync(command, text);
     const [entry] = discoverInstalledSkills([tool]);
     expect(entry.legacyCommand).toBe(true);
-    expect(uninstallSkillFromTool(entry, tool).success).toBe(true);
+    expect((await executeSkill(entry, tool, "uninstall")).success).toBe(false);
+    expect(readFileSync(command, "utf8")).toBe(text);
+    expect((await executeSkill(entry, tool, "uninstall", true)).success).toBe(true);
     expect(existsSync(command)).toBe(false);
   });
 
