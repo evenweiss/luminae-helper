@@ -18,7 +18,8 @@ import {
   isUpKey,
   makeTheme,
   useKeypress,
-  useMemo,
+  useEffect,
+  useRef,
   usePagination,
   usePrefix,
   useState,
@@ -47,7 +48,7 @@ const checkboxTheme = {
       keys.map(([key, action]) => `${styleText("bold", key)} ${styleText("dim", action)}`).join(styleText("dim", " • ")),
   },
   i18n: {
-    disabledError: "This option is disabled and cannot be toggled.",
+    disabledError: "该项不可选择",
     /** 焦点在功能行时用户按了空格：提示改用回车 */
     actionRowUseEnter: "此项为功能操作，请按回车确认",
     actionRowEmpty: "请至少选择一项",
@@ -73,20 +74,6 @@ function isNavigable(item) {
   return !Separator.isSeparator(item);
 }
 
-function isChecked(item) {
-  return !Separator.isSeparator(item) && item.checked;
-}
-
-function toggle(item) {
-  return isSelectable(item) ? { ...item, checked: !item.checked } : item;
-}
-
-function check(checked) {
-  return function (item) {
-    return isSelectable(item) ? { ...item, checked } : item;
-  };
-}
-
 function normalizeChoices(choices) {
   return choices.map((choice) => {
     if (Separator.isSeparator(choice)) return choice;
@@ -105,6 +92,7 @@ function normalizeChoices(choices) {
     const normalizedChoice = {
       value: choice.value,
       name,
+      search: choice.search ?? choice.item?.description,
       short: choice.short ?? name,
       checkedName: choice.checkedName ?? name,
       disabled: choice.disabled ?? false,
@@ -117,179 +105,151 @@ function normalizeChoices(choices) {
   });
 }
 
+export function filterChoices(choices, query) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return choices;
+  return choices.filter(item => isActionRow(item) || (isNavigable(item) &&
+    [item.name, item.value, item.description, item.search].some(text => String(text ?? "").toLowerCase().includes(needle))));
+}
+
+export function toggleVisible(items, visible, invert) {
+  const all = visible.some(item => isSelectable(item) && !item.checked);
+  const scope = new Set(visible);
+  return items.map(item => scope.has(item) && isSelectable(item)
+    ? { ...item, checked: invert ? !item.checked : all } : item);
+}
+
 export default createPrompt((config, done) => {
-  const { pageSize = 7, loop = true, required, validate = () => true } = config;
+  const { loop = true, required, validate = () => true } = config;
   const shortcuts = { all: "a", invert: "i", ...config.shortcuts };
   const theme = makeTheme(checkboxTheme, config.theme);
-  const { keybindings } = theme;
   const [status, setStatus] = useState("idle");
   const prefix = usePrefix({ status, theme });
-  const [items, setItems] = useState(normalizeChoices(config.choices));
-  const bounds = useMemo(() => {
-    const first = items.findIndex(isNavigable);
-    const last = items.findLastIndex(isNavigable);
-    if (first === -1) {
-      throw new ValidationError("[checkbox-with-action-rows] No navigable choices.");
-    }
-    return { first, last };
-  }, [items]);
-  const [active, setActive] = useState(bounds.first);
-  const [errorMsg, setError] = useState();
-  /** 若为 `__back__` / `__exit__`，表示用户在高亮功能行上按回车结束，用于 done 态展示文案 */
-  const [navSubmitValue, setNavSubmitValue] = useState(/** @type {string | null} */ (null));
+  const [items, setItems] = useState(() => normalizeChoices(config.choices));
+  const [cursor, setCursor] = useState(config.initialActive);
+  const [query, setQuery] = useState(config.initialQuery ?? "");
+  const [editing, setEditing] = useState(false);
+  const [error, setError] = useState();
+  const [height, setHeight] = useState(process.stdout.rows || 24);
+  const submitting = useRef(false);
+  useEffect(() => {
+    const resize = () => setHeight(process.stdout.rows || 24);
+    process.stdout.on("resize", resize);
+    return () => process.stdout.off("resize", resize);
+  }, []);
 
-  useKeypress(async (key) => {
-    if (isEnterKey(key)) {
-      const activeItem = items[active];
-      // 功能行：回车立即结束 prompt，返回单元素数组供 parseCheckboxResult 识别
-      if (activeItem && !Separator.isSeparator(activeItem) && isActionRow(activeItem)) {
-        if (activeItem.value === NAV_NEXT) {
-          const selection = items.filter(isChecked);
-          if (!selection.length) {
-            setError(theme.i18n.actionRowEmpty);
-            return;
-          }
-          setError(undefined);
-          setNavSubmitValue(null);
-          setStatus("done");
-          done(selection.map((choice) => choice.value));
-          return;
-        }
-        setError(undefined);
-        setNavSubmitValue(activeItem.value);
-        setStatus("done");
-        done([activeItem.value]);
-        return;
-      }
-
-      const selection = items.filter(isChecked);
-      const isValid = await validate([...selection]);
-      if (required && !selection.length) {
-        setError("At least one choice must be selected");
-      } else if (isValid === true) {
-        setNavSubmitValue(null);
-        setStatus("done");
-        done(selection.map((choice) => choice.value));
-      } else {
-        setError(isValid || "You must select a valid value");
-      }
-    } else if (isUpKey(key, keybindings) || isDownKey(key, keybindings)) {
-      if (errorMsg) {
-        setError(undefined);
-      }
-      if (
-        loop ||
-        (isUpKey(key, keybindings) && active !== bounds.first) ||
-        (isDownKey(key, keybindings) && active !== bounds.last)
-      ) {
-        const offset = isUpKey(key, keybindings) ? -1 : 1;
-        let next = active;
-        do {
-          next = (next + offset + items.length) % items.length;
-        } while (!isNavigable(items[next]));
-        setActive(next);
-      }
-    } else if (isSpaceKey(key)) {
-      const activeItem = items[active];
-      if (activeItem && !Separator.isSeparator(activeItem)) {
-        if (isActionRow(activeItem)) {
-          setError(theme.i18n.actionRowUseEnter ?? "此项为功能操作，请按回车确认");
-        } else if (activeItem.disabled) {
-          setError(theme.i18n.disabledError);
-        } else {
-          setError(undefined);
-          setItems(items.map((choice, i) => (i === active ? toggle(choice) : choice)));
-        }
-      }
-    } else if (key.name === shortcuts.all) {
-      const selectAll = items.some((choice) => isSelectable(choice) && !choice.checked);
-      setItems(items.map(check(selectAll)));
-    } else if (key.name === shortcuts.invert) {
-      setItems(items.map(toggle));
-    } else if (isNumberKey(key)) {
-      const selectedIndex = Number(key.name) - 1;
-      let selectableIndex = -1;
-      const position = items.findIndex((item) => {
-        if (Separator.isSeparator(item)) return false;
-        selectableIndex++;
-        return selectableIndex === selectedIndex;
-      });
-      const selectedItem = items[position];
-      if (selectedItem && isSelectable(selectedItem)) {
-        setActive(position);
-        setItems(items.map((choice, i) => (i === position ? toggle(choice) : choice)));
-      } else if (selectedItem && isActionRow(selectedItem)) {
-        setActive(position);
-      }
-    }
+  // 过滤只改变当前视图。选择始终以完整集合中的稳定值为准。
+  const visible = filterChoices(items, query);
+  const options = visible.filter(isSelectable);
+  const navigable = visible.filter(isNavigable);
+  const current = navigable.find(item => item.value === cursor) ?? navigable[0];
+  if (!current) throw new ValidationError("没有可用选项或导航项");
+  const selection = items.filter(item => isSelectable(item) && item.checked);
+  const hidden = selection.length - options.filter(item => item.checked).length;
+  const remember = (next = items, active = current.value, text = query) => config.onChange?.({
+    selected: next.filter(item => isSelectable(item) && item.checked).map(item => item.value),
+    active, query: text,
   });
 
-  const message = theme.style.message(config.message, status);
-  let description;
-  const page = usePagination({
-    items,
-    active,
-    renderItem({ item, isActive }) {
-      if (Separator.isSeparator(item)) {
-        return ` ${item.separator}`;
-      }
-      const cursor = isActive ? theme.icon.cursor : " ";
-      if (item.disabled) {
-        const disabledLabel = typeof item.disabled === "string" ? item.disabled : "(disabled)";
-        const checkbox = item.checked ? theme.icon.disabledChecked : theme.icon.disabledUnchecked;
-        return theme.style.disabled(`${cursor} ${checkbox} ${item.name} ${disabledLabel}`);
-      }
-      // 功能行：不占「○ + 空格」列——文案紧跟指针，与勾选行里圆圈所在列对齐（视觉上更靠左）
-      if (isActionRow(item)) {
-        if (isActive) {
-          description = item.description;
-        }
-        const color = isActive ? theme.style.highlight : (x) => x;
-        return color(`${cursor}${item.name}`);
-      }
-      if (isActive) {
-        description = item.description;
-      }
-      const checkbox = item.checked ? theme.icon.checked : theme.icon.unchecked;
-      const name = item.checked ? item.checkedName : item.name;
-      const color = isActive ? theme.style.highlight : (x) => x;
-      return color(`${cursor} ${checkbox} ${name}`);
-    },
-    pageSize,
-    loop,
-  });
-
-  if (status === "done") {
-    if (navSubmitValue === NAV_BACK) {
-      return [prefix, message, theme.style.answer("↩ 返回")].filter(Boolean).join(" ");
-    }
-    if (navSubmitValue === NAV_EXIT) {
-      return [prefix, message, theme.style.answer("✕ 退出")].filter(Boolean).join(" ");
-    }
-    const selection = items.filter(isChecked);
-    const answer = theme.style.answer(theme.style.renderSelectedChoices(selection, items));
-    return [prefix, message, answer].filter(Boolean).join(" ");
+  function search(text) {
+    const matches = filterChoices(items, text);
+    const active = matches.includes(current) && !isActionRow(current) ? current : matches.find(isNavigable);
+    setQuery(text);
+    setCursor(active?.value);
+    remember(items, active?.value, text);
   }
 
-  const keys = [
-    ["↑↓", "移动"],
-    ["space", "多选"],
-  ];
-  if (shortcuts.all) keys.push([shortcuts.all, "all"]);
-  if (shortcuts.invert) keys.push([shortcuts.invert, "invert"]);
-  keys.push(["⏎", "提交 / 执行"]);
-  const helpLine = theme.style.keysHelpTip(keys);
-  const indentedPage = page.split("\n").map((line) => " " + line).join("\n");
-  const lines = [
-    [prefix, message].filter(Boolean).join(" "),
-    indentedPage,
-    " ",
-    description ? theme.style.description(description) : "",
-    errorMsg ? theme.style.error(errorMsg) : "",
-    helpLine,
-  ]
-    .filter(Boolean)
-    .join("\n")
-    .trimEnd();
-  return `${lines}${cursorHide}`;
+  function change(next, item = current) {
+    setItems(next);
+    setCursor(item.value);
+    remember(next, item.value);
+  }
+
+  useKeypress(async key => {
+    if (submitting.current) return;
+    setError(undefined);
+    if (editing) {
+      if (isEnterKey(key)) setEditing(false);
+      else if (key.name === "escape") { search(""); setEditing(false); }
+      else if (key.name === "backspace") search([...query].slice(0, -1).join(""));
+      else if (!key.ctrl && !key.meta && key.sequence && !/[\x00-\x1f\x7f]/.test(key.sequence)) {
+        search(query + key.sequence);
+      }
+      return;
+    }
+    if (key.sequence === "/") { setEditing(true); return; }
+    if (key.name === "escape") { search(""); return; }
+    if (isEnterKey(key)) {
+      remember();
+      if ([NAV_BACK, NAV_EXIT].includes(current.value)) {
+        setStatus("done");
+        done([current.value]);
+        return;
+      }
+      // 普通行和「下一步」只走这一处校验，避免空选从功能行绕过。
+      if (required && !selection.length) { setError(theme.i18n.actionRowEmpty); return; }
+      submitting.current = true;
+      try {
+        const valid = await validate(selection);
+        if (valid !== true) { setError(valid || "请选择有效项目"); return; }
+        setStatus("done");
+        done(selection.map(item => item.value));
+      } catch (e) { setError(e.message || "无法验证选择"); }
+      finally { submitting.current = false; }
+      return;
+    }
+    const up = isUpKey(key, theme.keybindings);
+    if (up || isDownKey(key, theme.keybindings)) {
+      const next = navigable.indexOf(current) + (up ? -1 : 1);
+      if (loop || navigable[next]) change(items, navigable[(next + navigable.length) % navigable.length]);
+      return;
+    }
+    if (key.name === shortcuts.all || key.name === shortcuts.invert) {
+      change(toggleVisible(items, visible, key.name === shortcuts.invert));
+      return;
+    }
+    if (isSpaceKey(key) || isNumberKey(key)) {
+      const item = isSpaceKey(key) ? current : navigable[Number(key.name) - 1];
+      if (!item) return;
+      if (isActionRow(item)) {
+        change(items, item);
+        if (isSpaceKey(key)) setError(theme.i18n.actionRowUseEnter);
+      } else if (item.disabled) setError(theme.i18n.disabledError);
+      else change(items.map(row => row === item ? { ...row, checked: !row.checked } : row), item);
+    }
+  });
+
+  const page = usePagination({
+    items: visible,
+    active: visible.indexOf(current),
+    pageSize: Math.max(2, Math.min(config.pageSize ?? 16, height - 9)),
+    loop,
+    renderItem({ item, isActive }) {
+      if (Separator.isSeparator(item)) return " " + item.separator;
+      const cursor = isActive ? theme.icon.cursor : " ";
+      const paint = isActive ? theme.style.highlight : value => value;
+      if (isActionRow(item)) return paint(cursor + item.name);
+      if (item.disabled) {
+        const note = typeof item.disabled === "string" ? item.disabled : "不可选";
+        return theme.style.disabled(cursor + " - " + item.name + " " + note);
+      }
+      const icon = item.checked ? theme.icon.checked : theme.icon.unchecked;
+      return paint(cursor + " " + icon + " " + (item.checked ? item.checkedName : item.name));
+    },
+  });
+  const message = theme.style.message(config.message, status);
+  if (status === "done") return prefix + " " + message;
+  const keys = editing ? [["回车", "结束搜索"], ["Esc", "清空"]]
+    : [["↑↓", "移动"], ["空格", "勾选"], [shortcuts.all, "全选"], [shortcuts.invert, "反选"],
+      ["/", "搜索"], ...(query ? [["Esc", "清空"]] : []), ["回车", "确认"]];
+  const count = "已选 " + selection.length + " / " + items.filter(isSelectable).length;
+  return [
+    prefix + " " + message + "  " + count + (hidden ? "（隐藏 " + hidden + " 项）" : ""),
+    (query || editing) && "  搜索 " + query + (editing ? "▏" : ""),
+    query && !visible.some(row => isNavigable(row) && !isActionRow(row)) && "  当前无匹配，已有选择仍保留",
+    page.split("\n").map(line => " " + line).join("\n"),
+    current.description && theme.style.description(current.description),
+    error && theme.style.error(error),
+    "  " + theme.style.keysHelpTip(keys.filter(([key]) => key)),
+  ].filter(Boolean).join("\n") + cursorHide;
 });

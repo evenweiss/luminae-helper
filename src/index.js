@@ -1,15 +1,18 @@
 const usage = `用法：luminae-helper [命令]
 
   （无命令）                    交互式安装 / 更新 / 卸载
-  list                          查看已安装的技能与插件
-  outdated                      检查工具、技能与插件更新
+  list                          查看本地安装，清单读取不完整时返回 1
+  outdated                      查询工具版本及技能与插件来源快照
   skill install <技能ID...|--all> --tool <工具ID>
   skill uninstall <技能ID...|--all> --tool <工具ID>
   skill --help
-  plugin install|uninstall <插件名> --tool <工具>
+  plugin install|uninstall <插件名> [--tool <工具>]  默认 codex
   plugin --help
   --version, -v
-  --help, -h`;
+  --help, -h
+
+  本地插件安装可用 --source <本地包目录>。
+  遇到受保护内容，请先核对目标，仅对单个 ID 按提示使用 --confirm-change <确认摘要>。`;
 
 export async function runCli(argv = process.argv.slice(2)) {
   if (["--help", "-h"].includes(argv[0])) {
@@ -44,8 +47,8 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   if (argv[0] === "list") {
     const { printInstalledContent } = await import("./lib/ui.js");
-    printInstalledContent();
-    return 0;
+    const content = printInstalledContent();
+    return ["complete", "empty"].includes(content.status) ? 0 : 1;
   }
 
   if (argv.length) {

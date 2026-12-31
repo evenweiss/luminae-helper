@@ -63,7 +63,7 @@ async function fetchLatestVersion(packageName, registry) {
  * 比较两个 semver 版本号（简单比较，仅支持 x.y.z 格式）。
  * @returns {number} 正数=a>b, 0=相等, 负数=a<b
  */
-function compareSemver(a, b) {
+export function compareSemver(a, b) {
   const pa = a.replace(/^v/, "").split(".").map(Number);
   const pb = b.replace(/^v/, "").split(".").map(Number);
   for (let i = 0; i < 3; i++) {
@@ -80,44 +80,40 @@ export function printVersion() {
   console.log(`${pkg.name}@${pkg.version}`);
 }
 
-/**
- * 检查是否有新版本并输出提示。
- */
-export async function checkOutdated() {
-  const pkg = readPackageJson();
-  const currentVersion = pkg.version;
-  const packageName = pkg.name;
-  const registry = getRegistry();
+// 只查版本元数据。菜单所持的安装快照由会话维护，不随检查结果变化。
+export async function queryVersions() {
+  const { name, version } = readPackageJson();
+  const [latest, remote] = await Promise.all([
+    fetchLatestVersion(name, getRegistry()),
+    Promise.resolve().then(() => remotePublicTag()).then(tag => ({ tag }), error => ({ error: error.message })),
+  ]);
+  return { name, version, latest, cached: readCachedSource()?.tag, ...remote };
+}
 
-  console.log(TERM_GUTTER + `当前版本: ${packageName}@${currentVersion}`);
-  console.log(TERM_GUTTER + `检查更新中...`);
-
-  const latestVersion = await fetchLatestVersion(packageName, registry);
-
-  if (!latestVersion) {
-    console.log(chalk.yellow(TERM_GUTTER + "⚠ 无法获取最新版本信息，请检查网络连接"));
-  } else if (compareSemver(currentVersion, latestVersion) >= 0) {
-    console.log(chalk.green(TERM_GUTTER + `✓ 已是最新版本 (${currentVersion})`));
+export function printVersions({ name, version, latest, cached, tag, error }) {
+  const line = text => console.log(TERM_GUTTER + text);
+  line(`Luminae Helper · ${name}@${version}`);
+  if (typeof latest !== "string" || !/^v?\d+\.\d+\.\d+$/.test(latest)) {
+    line(chalk.yellow("无法获取工具最新版本，请检查网络连接"));
+  } else if (compareSemver(version, latest) < 0) {
+    line(`工具有新版本 ${latest}，可运行 npm install -g ${name}`);
   } else {
-    console.log(chalk.yellow(TERM_GUTTER + `⚠ 发现新版本: ${latestVersion}（当前: ${currentVersion})`));
-    console.log(TERM_GUTTER + `  更新命令: npm install -g ${packageName}`);
+    line(`工具无需更新（已发布 ${latest}）`);
   }
 
-  const cached = readCachedSource();
-  let latestTag;
-  try {
-    latestTag = await remotePublicTag();
-  } catch (error) {
-    console.log(chalk.yellow(TERM_GUTTER + `⚠ 无法检查技能与插件更新：${error.message}`));
+  line(`技能与插件来源 · 本地 ${cached || "无已验证快照"}`);
+  if (!tag) {
+    line(chalk.yellow(`无法检查正式来源：${error || "未找到正式版本"}`));
     return;
   }
-  if (!cached) {
-    console.log(chalk.yellow(TERM_GUTTER + `⚠ 本地没有已验证的技能快照（最新 ${latestTag}）`));
-    console.log(TERM_GUTTER + "  安装命令: luminae-helper");
-  } else if (cached.tag === latestTag) {
-    console.log(chalk.green(TERM_GUTTER + `✓ 技能与插件已是最新 (${latestTag})`));
-  } else {
-    console.log(chalk.yellow(TERM_GUTTER + `⚠ 技能与插件有更新: ${latestTag}（本地 ${cached.tag}）`));
-    console.log(TERM_GUTTER + "  更新命令: luminae-helper");
+  line(`最新来源 ${tag}`);
+  if (cached) {
+    const order = compareSemver(cached, tag);
+    line(order === 0 ? "本地来源快照已是最新" : order < 0 ? "来源有新版本" : "本地来源快照高于远端");
   }
+  line("进入「安装 / 更新」可检查具体内容变化。");
+}
+
+export async function checkOutdated() {
+  printVersions(await queryVersions());
 }

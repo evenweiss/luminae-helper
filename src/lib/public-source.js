@@ -71,6 +71,20 @@ function stableTags(text) {
       return a.localeCompare(b);
     });
 }
+function verifySnapshot({ root, commit }) {
+  const run = (...args) => execFileSync("git", args, {
+    cwd: root, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+  }).trim();
+  if (run("rev-parse", "HEAD") !== commit || run("status", "--porcelain", "--untracked-files=all", "--ignored")) {
+    throw new Error("来源快照已发生变化，请重新进入安装页");
+  }
+}
+
+function hold(cacheDir, source) {
+  return leaseSource(cacheDir, { ...source, verify: () => verifySnapshot(source) });
+}
+
 // Offline checks are synchronous so uninstall never needs a source fetch.
 export function readCachedSource(options = {}) {
   const { repo, cacheDir } = optionsWithDefaults(options);
@@ -78,10 +92,10 @@ export function readCachedSource(options = {}) {
     const info = JSON.parse(readFileSync(join(cacheDir, "current.json"), "utf8"));
     if (info.repo !== repo || !/^[a-f0-9]{40,64}$/.test(info.commit) || stableTags(info.tag)[0] !== info.tag) return null;
     const root = join(resolve(cacheDir), "snapshots", info.commit);
-    const run = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"] }).trim();
-    if (run("rev-parse", "HEAD") !== info.commit || run("status", "--porcelain", "--untracked-files=all", "--ignored")) return null;
-    if (discoverSkills(root).length === 0) return null;
-    return { root, tag: normalizeTag(info.tag), commit: info.commit };
+    verifySnapshot({ root, commit: info.commit });
+    const skills = discoverSkills(root);
+    if (!skills.length) return null;
+    return { root, tag: normalizeTag(info.tag), commit: info.commit, skills };
   } catch { return null; }
 }
 
@@ -89,7 +103,7 @@ export async function acquireCachedSource(options = {}) {
   const resolved = optionsWithDefaults(options);
   return withCacheLock(resolved.cacheDir, () => {
     const source = readCachedSource(resolved);
-    const held = source ? leaseSource(resolved.cacheDir, source) : null;
+    const held = source ? hold(resolved.cacheDir, source) : null;
     cleanupCache(resolved.cacheDir);
     return held;
   });
@@ -119,7 +133,7 @@ export async function refreshPublicSource(options = {}) {
     cleanupCache(resolved.cacheDir);
     try {
       const source = await refreshUnlocked(resolved);
-      return leaseSource(resolved.cacheDir, source);
+      return hold(resolved.cacheDir, source);
     } catch (error) {
       throw sourceError(error);
     } finally { cleanupCache(resolved.cacheDir); }
@@ -160,11 +174,12 @@ async function refreshUnlocked(options) {
   if (await git(["rev-parse", "HEAD"], root) !== commit || await git(["status", "--porcelain", "--untracked-files=all", "--ignored"], root)) {
     throw new Error("技能快照已被修改，请保留本地改动并移走该快照后重试");
   }
-  if (discoverSkills(root).length === 0) throw new Error("正式版本没有可安装的技能");
+  const skills = discoverSkills(root);
+  if (!skills.length) throw new Error("正式版本没有可安装的技能");
   const pointer = join(cacheDir, `current-${randomUUID()}.json`);
   try {
     writeFileSync(pointer, JSON.stringify({ repo, tag, commit }) + "\n");
     renameSync(pointer, join(cacheDir, "current.json"));
   } finally { rmSync(pointer, { force: true }); }
-  return { root, tag, commit };
+  return { root, tag, commit, skills };
 }
